@@ -1,0 +1,27 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+!.env.prod.example
+.venv/
+.uv-cache/
+.local/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.pyc
+
+# локальные бд, дампы, логи и веса моделей вне .local/
+*.log
+*.pid
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.sql.gz
+*.bak
+*.onnx
+*.npz
+*.pt
+*.pth
