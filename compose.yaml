@@ -1,0 +1,30 @@
+# только для локальных вымышленных данных
+x-postgres: &postgres
+  image: postgres:17
+  environment: &env
+    POSTGRES_USER: lost
+    POSTGRES_HOST_AUTH_METHOD: trust
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U lost -d $$POSTGRES_DB"]
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+services:
+  db:
+    <<: *postgres
+    environment:
+      <<: *env
+      POSTGRES_DB: lost
+    ports: ["127.0.0.1:55432:5432"]
+    volumes: ["lost:/var/lib/postgresql/data"]
+  test-db:
+    <<: *postgres
+    environment:
+      <<: *env
+      POSTGRES_DB: lost_test
+    ports: ["127.0.0.1:55433:5432"]
+    tmpfs: ["/var/lib/postgresql/data"]
+
+volumes:
+  lost:
