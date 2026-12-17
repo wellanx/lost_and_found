@@ -18,10 +18,16 @@ def parse(update: Update, bot_id: int) -> Event | None:
     if callback and (not message.from_user or message.from_user.id != bot_id):
         return None
     files: tuple[str, ...] = ()
+    unsupported = False
     if not callback and message.photo:
         files = (message.photo[-1].file_id,)
     elif not callback and message.document:
-        files = (message.document.file_id,)
+        if (message.document.mime_type or "").lower() in {"image/jpeg", "image/png", "image/webp"}:
+            files = (message.document.file_id,)
+        else:
+            unsupported = True
+    elif not callback and message.text is None:
+        unsupported = True
     return Event(
         "telegram",
         str(sender.id),
@@ -30,6 +36,8 @@ def parse(update: Update, bot_id: int) -> Event | None:
         "" if callback else (message.text or message.caption or ""),
         (callback.data or "") if callback else "",
         files,
+        message.media_group_id if files else None,
+        unsupported,
     )
 
 

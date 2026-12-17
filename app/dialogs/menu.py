@@ -17,6 +17,20 @@ def command(value: str, actions: list[str]) -> str:
     value = value.strip().casefold().replace("ё", "е")
     if value in ("меню", "в меню", "/start", "/menu"):
         return "home"
+    labels = {
+        "продолжить": ("resume",),
+        "начать заново": ("new",),
+        "удалить черновик": ("discard",),
+        "назад": ("back", "revise", "found", "open"),
+        "отмена": ("resume",),
+        "черновики": ("drafts",),
+    }
+    if value == "назад":
+        for action in actions:
+            if (action.startswith("form:") and ":back:" in action) or action.endswith(":back"):
+                return action
+    if value in labels:
+        return next((a for a in actions if a.split(":")[0] in labels[value]), "home")
     for button in HOME_SCREEN.buttons:
         if value == button.label.split(" ", 1)[1].replace("ё", "е"):
             return button.action

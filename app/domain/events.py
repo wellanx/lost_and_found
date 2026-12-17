@@ -12,6 +12,8 @@ class Event:
     text: str = ""
     action: str = ""
     files: tuple[str, ...] = ()
+    album: str | None = None
+    unsupported: bool = False
 
 
 @dataclass(frozen=True, slots=True)

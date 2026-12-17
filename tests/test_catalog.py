@@ -68,7 +68,10 @@ async def test_catalog(engine: AsyncEngine, source: Platform, target: Platform) 
     outdated = await author.send(action=f"archive:{number}:1")
     assert "изменилась" in outdated.text
     await author.send(action=edited.buttons[2].action)
-    at_desk = await author.send("3")
+    await author.send("3")
+    await author.send("ресепшен")
+    await author.send("не помню точнее")
+    at_desk = await author.send("1")
     assert "ресепшен" in at_desk.text and "B526" in at_desk.text
     assert old in [b.action for b in (await reader.send("все потеряшки")).buttons]
     await author.send(action=at_desk.buttons[3].action)
@@ -106,7 +109,9 @@ async def test_changed_draft(engine: AsyncEngine) -> None:
     await user.send("нашёл " + THERMOS)
     preview = await user.send("1")
     await user.send("2")
-    newer = await user.send("2")
+    await user.send("2")
+    await user.send("использовать B528")
+    newer = await user.send("только что")
     assert "оставлено на месте" in newer.text
     assert "недоступен" in (await user.send(action=preview.buttons[0].action)).text
     assert "готово" in (await user.send(action=newer.buttons[0].action)).text

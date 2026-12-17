@@ -85,3 +85,45 @@ def test_https_required() -> None:
                 time_callback_secret=SecretStr(uuid4().hex),
             )
         )
+
+
+async def test_handoff_by_time_buttons(engine: AsyncEngine) -> None:
+    from app.services.dispatch import dispatch
+    from tests.test_catalog import Session
+
+    settings = config()
+    buttons = Buttons.configured(settings)
+    assert buttons
+    event = Event("time", uuid4().hex, "private", "first", "нашёл термос, B528")
+    screen = await dispatch(engine, event)
+    assert screen
+    props = buttons.props(event, screen)
+    async with httpx.AsyncClient(
+        base_url="https://test.invalid",
+        transport=httpx.ASGITransport(app=create_app(settings, engine)),
+    ) as api:
+        for label in (
+            "передал сотруднику",
+            "гардероб",
+            "не помню точнее",
+            "к предпросмотру",
+            "✅ опубликовать",
+        ):
+            attachments = props["attachments"]
+            assert isinstance(attachments, list)
+            choice = next(a for a in attachments[0]["actions"] if a["name"] == label)
+            data = {
+                "user_id": event.actor,
+                "channel_id": event.chat,
+                "context": choice["integration"]["context"],
+            }
+            response = await api.post("/time/actions", json=data)
+            assert response.status_code == 200
+            update = response.json()["update"]
+            props = update["props"]
+        assert "готово!" in update["message"]
+        assert "update" not in (await api.post("/time/actions", json=data)).json()
+    reader = Session(engine, "telegram", event.actor)
+    result = await reader.send("все потеряшки")
+    card = await reader.send(action=result.buttons[0].action)
+    assert "B528" in card.text and "по словам автора, передано в гардероб" in card.text

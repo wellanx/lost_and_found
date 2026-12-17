@@ -65,7 +65,21 @@ def parse(payload: str | bytes, bot_id: str) -> Event | None:
             return None
         if not isinstance(post["message"], str):
             return None
-        return Event("time", ids[0], ids[1], ids[2], post["message"], files=tuple(files))
+        metadata = post.get("metadata") or {}
+        types = {info["id"]: info.get("mime_type", "") for info in (metadata.get("files") or [])}
+        unsupported = any(
+            file in types and types[file] not in {"image/jpeg", "image/png", "image/webp"}
+            for file in files
+        )
+        return Event(
+            "time",
+            ids[0],
+            ids[1],
+            ids[2],
+            post["message"],
+            files=tuple(files),
+            unsupported=unsupported,
+        )
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
