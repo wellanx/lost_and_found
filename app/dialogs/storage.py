@@ -16,6 +16,8 @@ from app.domain.storage import (
     observation,
     origin,
     points,
+    public_title,
+    safe_point,
     sensitive,
     storage_text,
 )
@@ -33,18 +35,18 @@ def prefix(item: Item) -> str:
     )
 
 
-def option(item: Item, label: str, op: str) -> Button:
-    return Button(label, f"{prefix(item)}:{op}")
+def option(item: Item, label: str, op: str, short: str = "") -> Button:
+    return Button(label, f"{prefix(item)}:{op}", short)
 
 
 def storage_buttons(item: Item) -> tuple[Button, ...]:
-    choices = [option(item, "пока у меня", "finder")]
+    choices = [option(item, "пока у меня", "finder", "у меня")]
     if not sensitive(item):
-        choices.append(option(item, "оставил на месте", "here"))
-    choices.append(option(item, "передал сотруднику", "desk"))
+        choices.append(option(item, "оставил на месте", "here", "на месте"))
+    choices.append(option(item, "передал сотруднику", "desk", "у сотрудника"))
     if sensitive(item):
         choices.append(option(item, "уже ушёл", "left"))
-    choices.append(option(item, "куда отнести?", "help"))
+    choices.append(option(item, "куда отнести?", "help", "куда сдать?"))
     return tuple(choices)
 
 
@@ -53,12 +55,12 @@ def storage_screen(item: Item) -> Screen:
     page = data.get("page", "root")
     choices: list[Button] = []
 
-    def add(label: str, op: str) -> None:
-        choices.append(option(item, label, op))
+    def add(label: str, op: str, short: str = "") -> None:
+        choices.append(option(item, label, op, short))
 
     if page == "root":
         return Screen(
-            f"№{item.id} · {item.title}\nгде вещь сейчас?",
+            f"№{item.id} · {public_title(item)}\nгде вещь сейчас?",
             (*storage_buttons(item), Button("назад", f"open:{item.id}"), HOME),
             prefix(item),
         )
@@ -78,19 +80,30 @@ def storage_screen(item: Item) -> Screen:
             text += "\nплощадка · " + CAMPUSES[site]
         for point in points(site):
             add(POINTS[point][0], point)
-        add("другая площадка", "site")
-        add("пока не передал", "cancel")
+        add("другая площадка", "site", "сменить место")
+        add("пока не передал", "cancel", "ещё не сдал")
     elif page == "detail":
         point = data["point"]
         text = POINTS[point][0] + " · " + POINTS[point][2] + " без имён и контактов."
-        if data.get("detail"):
-            add("оставить · " + data["detail"], "keep")
+        if sensitive(item):
+            text = "укажи только место передачи, например «вход 2», «стойка 1» или «пост 3». не пиши имена и реквизиты."
+        if data.get("detail") and (not sensitive(item) or safe_point(data["detail"])):
+            add("оставить · " + data["detail"], "keep", "оставить")
         if point != "other" and data["campus"] not in ("other", "skip"):
-            add("не помню точнее", "skip")
+            add("не помню точнее", "skip", "не помню")
     elif page == "deskcheck":
         text = storage_text(replace(item, storage="desk", storage_info=data))
-        add("к предпросмотру" if item.status == "draft" else "сохранить", "save")
-        add("изменить номер" if "inventory" in data else "добавить номер реестра", "inventory")
+        add(
+            "к предпросмотру" if item.status == "draft" else "сохранить",
+            "save",
+            "предпросмотр" if item.status == "draft" else "",
+        )
+        if not sensitive(item):
+            add(
+                "изменить номер" if "inventory" in data else "добавить номер реестра",
+                "inventory",
+                "№ в реестре",
+            )
     elif page == "inventory":
         text = "введи номенклатурный номер из реестра цу со знаком №, например №42. не присылай номер документа."
         if "inventory" in data:
@@ -98,17 +111,17 @@ def storage_screen(item: Item) -> Screen:
     elif page == "here":
         text = "где именно искать? например, «B528, на подоконнике у двери»."
         if item.place:
-            add("использовать " + item.place, "room")
+            add("использовать " + item.place, "room", item.place)
         if data.get("custom") and data.get("detail"):
-            add("оставить · " + data["detail"], "keep")
+            add("оставить · " + data["detail"], "keep", "оставить")
         add("уточнить", "zone")
         if not item.place:
-            add("только сообщить, что видел", "unknown")
-        add("я забрал вещь", "finder")
+            add("только сообщить, что видел", "unknown", "без места")
+        add("я забрал вещь", "finder", "забрал")
     elif page == "zone":
         text = "напиши короткий ориентир без имён и контактов, например «у лифтов на первом этаже»."
         if data.get("detail"):
-            add("оставить · " + data["detail"], "keep")
+            add("оставить · " + data["detail"], "keep", "оставить")
     elif page == "time":
         text = "когда ты видел вещь? выбери «только что» или введи дату и время по москве в формате дд.мм.гггг чч:мм."
         if data.get("detail") and not sensitive(item):
@@ -116,21 +129,21 @@ def storage_screen(item: Item) -> Screen:
         add("только что", "now")
         if sensitive(item):
             text = "точное место скрою. сообщи о находке сотруднику через «маяк».\n" + text
-            add("сообщить в «маяк»", "mayak")
+            add("сообщить в «маяк»", "mayak", "в «маяк»")
     elif page == "mayak":
         text = MAYAK
     elif page == "question":
         text = (
             "напиши вопрос о скрытой примете без ответа и личных данных. его не будет в карточке."
         )
-        add("стандартный вопрос", "default")
+        add("стандартный вопрос", "default", "стандартный")
         if not sensitive(item):
             add("без вопроса", "none")
     else:
         raise ValueError("неизвестный шаг хранения")
     add("назад", "back")
     if item.status == "draft":
-        choices.append(Button("удалить черновик", f"discard:{item.id}:{item.version}"))
+        choices.append(Button("удалить черновик", f"discard:{item.id}:{item.version}", "удалить"))
     return Screen(text, (*choices, HOME), prefix(item))
 
 
@@ -187,7 +200,7 @@ async def advance(catalog: Catalog, item: Item, op: str, value: str) -> Item | N
         if op == "skip":
             data.pop("detail", None)
         elif op != "keep":
-            if not landmark(value):
+            if not landmark(value) or (sensitive(item) and not safe_point(value)):
                 return None
             data["detail"] = value
         return await go("deskcheck", **data)

@@ -15,6 +15,7 @@ from app.domain.categories import (
     campus,
     next_stage,
     normalize_room,
+    private_hint,
     protected,
 )
 from app.domain.events import Button, Screen
@@ -32,14 +33,24 @@ FIELD_PROMPTS = {
 TECH = {"power": "зарядка или кабель", "device": "устройство", "unknown": "не уверен"}
 
 
-def button(item: Item, label: str, op: str, arg: str = "") -> Button:
+def button(item: Item, label: str, op: str, arg: str = "", short: str = "") -> Button:
     suffix = f":{arg}" if arg else ""
-    return Button(label, f"form:{item.id}:{item.version}:{op}{suffix}")
+    return Button(label, f"form:{item.id}:{item.version}:{op}{suffix}", short)
+
+
+CATEGORY_CAPTIONS = {"docs": "🪪 документы", "keys": "🔑 ценности", "bottles": "💧 посуда"}
+KIND_CAPTIONS = {
+    "банковская карта": "карта банка",
+    "предмет гигиены": "гигиена",
+    "спортинвентарь": "для спорта",
+}
 
 
 def categories(item: Item | None = None) -> tuple[Button, ...]:
     return tuple(
-        button(item, c.label, "cat", key) if item else Button(c.label, f"start:{key}")
+        button(item, c.label, "cat", key, CATEGORY_CAPTIONS.get(key, ""))
+        if item
+        else Button(c.label, f"start:{key}", CATEGORY_CAPTIONS.get(key, ""))
         for key, c in CATEGORIES.items()
     )
 
@@ -70,7 +81,10 @@ def form_screen(item: Item) -> Screen | None:
         back = "storage" if "category" in data else "exit"
     elif stage == "tech":
         prompt = "что за техника?"
-        buttons.extend(button(item, label, "tech", key) for key, label in TECH.items())
+        buttons.extend(
+            button(item, label, "tech", key, "зарядка / кабель" if key == "power" else "")
+            for key, label in TECH.items()
+        )
         back = "category"
     elif stage == "kind":
         prompt = CATEGORIES[category].label + " · уточни предмет"
@@ -83,11 +97,13 @@ def form_screen(item: Item) -> Screen | None:
                 and (kind in POWER) != (data["kind"] == "зарядка или кабель")
             ):
                 continue
-            buttons.append(button(item, kind, "kind", str(i)))
+            buttons.append(button(item, kind, "kind", str(i), KIND_CAPTIONS.get(kind, "")))
         buttons.append(button(item, "пропустить", "done"))
         back = "tech" if category == "tech" else "category"
     elif stage == "campus":
         prompt = f"{item.title} · где нашли вещь?"
+        if private:
+            prompt += "\nпокажу только тип вещи и площадку. фото, подпись и номер аудитории скрою."
         buttons.extend(button(item, name, "site", key) for key, name in CAMPUSES.items())
         if not private:
             prompt += "\nможно сразу написать номер аудитории."
@@ -123,7 +139,9 @@ def form_screen(item: Item) -> Screen | None:
         buttons.append(Button("назад", "found"))
     else:
         buttons.append(button(item, "назад", "back", back))
-    buttons.extend([Button("удалить черновик", f"discard:{item.id}:{item.version}"), HOME])
+    buttons.extend(
+        [Button("удалить черновик", f"discard:{item.id}:{item.version}", "удалить"), HOME]
+    )
     step = "draftroom" if stage == "room" else stage
     return Screen(prompt, tuple(buttons), f"{step}:{item.id}:{item.version}")
 
@@ -224,6 +242,8 @@ async def apply_form(catalog: Catalog, item: Item, op: str, arg: str) -> Item | 
         stage = "attributes"
     elif op == "input" and stage in (*FIELD_PROMPTS, "campus"):
         key = "room" if stage == "campus" else stage
+        if category not in PRIVATE and private_hint(arg):
+            return await catalog.move_draft(item.id, item.version, "storage", value=arg)
         checked = validate_detail(key, arg)
         if not checked or (category in PRIVATE and key == "room"):
             return None

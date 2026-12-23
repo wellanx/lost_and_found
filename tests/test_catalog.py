@@ -94,12 +94,16 @@ async def test_catalog(engine: AsyncEngine, source: Platform, target: Platform) 
 async def test_no_private_content(engine: AsyncEngine) -> None:
     session = Session(engine, "time", uuid4().hex)
     await session.send("нашёл вещь")
-    for value in ("паспорт, B528", "пропуск тест", "карта 0000", "ключи", "тест @контакт"):
-        result = await session.send(value)
-        assert result.step == "describe" and value not in result.text
+    invalid = await session.send("тест @контакт")
+    assert invalid.step == "describe" and "@контакт" not in invalid.text
+    for value in ("паспорт, B528", "пропуск тест", "карта 0000", "ключи"):
+        result = await session.send("нашёл " + value)
+        assert result.step.startswith(("campus:", "storage:"))
+        assert all(raw not in result.text for raw in ("B528", "тест", "0000"))
+        assert "фото" in result.text
     upload = Event("time", session.actor, "private", "a", "пропуск тест", files=("mock",))
     reply = await dispatch(engine, upload)
-    assert reply and "пропуск" not in reply.text
+    assert reply and "пропуск цу" in reply.text and "тест" not in reply.text
     assert await dispatch(engine, upload) is None
     assert await session.send("меню") == HOME_SCREEN
 

@@ -29,7 +29,7 @@ async def test_resume_after_reconnect(engine: AsyncEngine, platform: Platform) -
     await user.send("в меню")
     await user.send("нашёл вещь")
     assert await user.send("1") == edit
-    assert "B528" in (await user.send("паспорт")).text
+    assert "B528" in (await user.send("тест @контакт")).text
     changed = await user.send("чёрный термос, B526")
     assert "B526" in changed.text and "у нашедшего" in changed.text
     assert "недоступен" in (await user.send(action=preview.buttons[0].action)).text

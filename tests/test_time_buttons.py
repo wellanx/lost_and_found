@@ -103,10 +103,10 @@ async def test_handoff_by_time_buttons(engine: AsyncEngine) -> None:
         transport=httpx.ASGITransport(app=create_app(settings, engine)),
     ) as api:
         for label in (
-            "передал сотруднику",
+            "у сотрудника",
             "гардероб",
-            "не помню точнее",
-            "к предпросмотру",
+            "не помню",
+            "предпросмотр",
             "✅ опубликовать",
         ):
             attachments = props["attachments"]

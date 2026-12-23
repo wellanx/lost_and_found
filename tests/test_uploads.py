@@ -109,9 +109,9 @@ async def test_private_album(engine: AsyncEngine) -> None:
         album="album",
     )
     answer = await dispatch(engine, e)
-    assert answer and "пропуск" not in answer.text
+    assert answer and "пропуск цу" in answer.text and "тест" not in answer.text
     assert await dispatch(engine, replace(e, key="next", text="")) is None
-    assert await uploads(engine, e.actor) == []
+    assert await uploads(engine, e.actor) == [[]]
 
 
 @pytest.mark.parametrize("platform", ["time", "telegram"])

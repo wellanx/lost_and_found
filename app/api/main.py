@@ -1,13 +1,16 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from app.adapters import time
 from app.adapters.time_buttons import Buttons, Click
 from app.core.settings import Settings
 from app.services.dispatch import dispatch
+from app.services.photos import Photos
 
 
 def create_app(settings: Settings, engine: AsyncEngine | None = None) -> FastAPI:
@@ -40,8 +43,15 @@ def create_app(settings: Settings, engine: AsyncEngine | None = None) -> FastAPI
             if event is None:
                 raise HTTPException(403, "кнопка недоступна")
             try:
-                screen = await dispatch(db, event)
-            except (SQLAlchemyError, OSError, TimeoutError):
+                async with time.client(settings) as api_client:
+                    photos = Photos.configured(
+                        settings, lambda file: time.download(api_client, file)
+                    )
+                    screen = await dispatch(db, event, photos)
+                    if screen and screen.image:
+                        await time.reply(api_client, event, screen, buttons)
+                        return {"ephemeral_text": "фото в новом сообщении."}
+            except (SQLAlchemyError, OSError, TimeoutError, httpx.HTTPError):
                 raise HTTPException(503, "не удалось проверить действие") from None
             if screen is None:
                 return {"ephemeral_text": "эта кнопка уже недоступна. напиши «меню»."}

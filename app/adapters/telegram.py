@@ -1,10 +1,17 @@
 from contextlib import suppress
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.types import (
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+)
 
 from app.domain.events import Event, Screen
+from app.domain.photos import MAX_FILE, LimitedBuffer
 
 
 def parse(update: Update, bot_id: int) -> Event | None:
@@ -41,10 +48,50 @@ def parse(update: Update, bot_id: int) -> Event | None:
     )
 
 
+async def download(bot: Bot, file_id: str) -> bytes:
+    try:
+        file = await bot.get_file(file_id)
+        if not file.file_path or (file.file_size is not None and file.file_size > MAX_FILE):
+            raise ValueError("фото недоступно или слишком велико")
+        buf = LimitedBuffer()
+        await bot.download_file(file.file_path, destination=buf, timeout=15)
+        return buf.getvalue()
+    except TelegramAPIError:
+        raise OSError("не удалось получить вложение") from None
+
+
+PAIR_LIMIT = 12
+
+
+def keyboard(screen: Screen) -> InlineKeyboardMarkup:
+    # оставляем длинному действию всю строку, сохраняя порядок номеров в сообщении
+    rows: list[list[InlineKeyboardButton]] = []
+    for button in screen.buttons:
+        key = InlineKeyboardButton(text=button.caption, callback_data=button.action)
+        if rows and len(rows[-1]) == 1 and max(len(rows[-1][0].text), len(key.text)) <= PAIR_LIMIT:
+            rows[-1].append(key)
+        else:
+            rows.append([key])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def reply(bot: Bot, event: Event, update: Update, screen: Screen) -> None:
-    keys = [InlineKeyboardButton(text=b.label, callback_data=b.action) for b in screen.buttons]
-    markup = InlineKeyboardMarkup(inline_keyboard=[keys[i : i + 2] for i in range(0, len(keys), 2)])
+    markup = keyboard(screen)
     chat_id = int(event.chat)
+    if screen.image:
+        try:
+            await bot.send_photo(
+                chat_id,
+                BufferedInputFile(screen.image, filename="item.jpg"),
+                caption=screen.numbered(),
+                reply_markup=markup,
+            )
+            return
+        except TelegramBadRequest:
+            await bot.send_message(
+                chat_id, "не удалось отправить фото.\n" + screen.numbered(), reply_markup=markup
+            )
+            return
     if update.callback_query and isinstance(update.callback_query.message, Message):
         try:
             await bot.edit_message_text(

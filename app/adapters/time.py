@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -9,6 +10,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from app.adapters.time_buttons import Buttons
 from app.core.settings import Settings
 from app.domain.events import Event, Screen
+from app.domain.photos import MAX_FILE, LimitedBuffer
 
 
 def client(settings: Settings) -> httpx.AsyncClient:
@@ -84,10 +86,47 @@ def parse(payload: str | bytes, bot_id: str) -> Event | None:
         return None
 
 
+async def download(api: httpx.AsyncClient, file_id: str) -> bytes:
+    try:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", file_id):
+            raise ValueError("неверный идентификатор файла")
+        async with api.stream(
+            "GET", f"files/{file_id}", headers={"Accept-Encoding": "identity"}
+        ) as response:
+            response.raise_for_status()
+            if (
+                response.headers.get("content-encoding", "identity") != "identity"
+                or int(response.headers.get("content-length", "0")) > MAX_FILE
+            ):
+                raise ValueError("фото слишком велико")
+            buf = LimitedBuffer()
+            async for part in response.aiter_bytes(65536):
+                buf.write(part)
+            return buf.getvalue()
+    except httpx.HTTPError:
+        raise OSError("не удалось получить вложение") from None
+
+
+async def upload(api: httpx.AsyncClient, chat: str, data: bytes) -> str:
+    response = await api.post(
+        "files", data={"channel_id": chat}, files={"files": ("item.jpg", data, "image/jpeg")}
+    )
+    response.raise_for_status()
+    file_id = response.json()["file_infos"][0]["id"]
+    if not isinstance(file_id, str) or not file_id:
+        raise ValueError("не удалось загрузить фото")
+    return file_id
+
+
 async def reply(
     api: httpx.AsyncClient, event: Event, screen: Screen, buttons: Buttons | None = None
 ) -> None:
     body: dict[str, object] = {"channel_id": event.chat, "message": screen.numbered()}
+    if screen.image:
+        try:
+            body["file_ids"] = [await upload(api, event.chat, screen.image)]
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError):
+            body["message"] = "не удалось отправить фото.\n" + screen.numbered()
     if buttons:
         body["props"] = buttons.props(event, screen)
     response = await api.post("posts", json=body)

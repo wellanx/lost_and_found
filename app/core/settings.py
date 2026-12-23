@@ -9,6 +9,12 @@ type Platform = Literal["time", "telegram"]
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    s3_endpoint: str = ""
+    s3_access_key: SecretStr = SecretStr("")
+    s3_secret_key: SecretStr = SecretStr("")
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    photo_approved_hashes: str = ""
     time_base_url: str = "https://time.cu.ru"
     time_callback_url: str = ""
     time_callback_secret: SecretStr = SecretStr("")

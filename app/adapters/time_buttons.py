@@ -64,7 +64,7 @@ class Buttons:
             actions.append(
                 {
                     "id": f"button{i}",
-                    "name": button.label,
+                    "name": button.caption,
                     "type": "button",
                     "integration": {"url": self.url, "context": ctx.model_dump()},
                 }

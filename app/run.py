@@ -16,6 +16,7 @@ from app.adapters.time_buttons import Buttons
 from app.core.settings import Platform, Settings
 from app.domain.events import Button, Event, Screen
 from app.services.dispatch import dispatch
+from app.services.photos import Photos
 
 log = structlog.get_logger()
 
@@ -24,19 +25,20 @@ def failure(platform: Platform, error: Exception) -> None:
     log.warning("ошибка", operation=uuid4().hex, platform=platform, error=type(error).__name__)
 
 
-async def handle(engine: AsyncEngine, event: Event) -> Screen | None:
+async def handle(engine: AsyncEngine, event: Event, photos: Photos | None = None) -> Screen | None:
     try:
-        return await dispatch(engine, event)
+        return await dispatch(engine, event, photos)
     except (SQLAlchemyError, OSError, TimeoutError) as error:
         failure(event.platform, error)
         return Screen(
             "пока не удалось проверить публикацию. открой свои объявления.",
-            (Button("проверить ещё раз", "mine"),),
+            (Button("проверить ещё раз", "mine", "повторить"),),
         )
 
 
 async def poll(settings: Settings, engine: AsyncEngine) -> None:
     async with Bot(settings.telegram_bot_token.get_secret_value()) as bot:
+        photos = Photos.configured(settings, lambda file: telegram.download(bot, file))
         offset = None
         while True:
             try:
@@ -47,7 +49,7 @@ async def poll(settings: Settings, engine: AsyncEngine) -> None:
                     event = telegram.parse(update, bot.id)
                     if event:
                         await telegram.acknowledge(bot, update)
-                        screen = await handle(engine, event)
+                        screen = await handle(engine, event, photos)
                         if screen:
                             await telegram.reply(bot, event, update, screen)
                     offset = update.update_id + 1
@@ -59,6 +61,7 @@ async def poll(settings: Settings, engine: AsyncEngine) -> None:
 async def listen(settings: Settings, engine: AsyncEngine) -> None:
     buttons = Buttons.configured(settings)
     async with time.client(settings) as api:
+        photos = Photos.configured(settings, lambda file: time.download(api, file))
         delay = 1
         while True:
             try:
@@ -67,7 +70,7 @@ async def listen(settings: Settings, engine: AsyncEngine) -> None:
                     async for raw in ws:
                         delay = 1
                         event = time.parse(raw, bot_id)
-                        if event and (screen := await handle(engine, event)):
+                        if event and (screen := await handle(engine, event, photos)):
                             try:
                                 await time.reply(api, event, screen, buttons)
                             except httpx.HTTPError as error:

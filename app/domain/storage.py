@@ -4,7 +4,18 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.domain.categories import CAMPUSES, CATEGORIES, SENSITIVE, campus, infer, protected
+from app.domain.categories import (
+    CAMPUSES,
+    CATEGORIES,
+    LABELS,
+    PRIVATE,
+    SENSITIVE,
+    campus,
+    infer,
+    private_fields,
+    private_hint,
+    protected,
+)
 from app.domain.items import Item
 
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -32,8 +43,24 @@ def points(site: str) -> list[str]:
     return [p for p in POINTS if site == "dukat" or p not in {"gym", "library"}]
 
 
+def private_data(item: Item) -> dict[str, str] | None:
+    """повторная проверка в том числе для карточек из старых версий."""
+    data = item.features
+    category = data.get("category", "")
+    if category in PRIVATE:
+        return private_fields(category, data.get("kind", ""), origin(item))
+    for value in (item.title, data.get("kind", ""), *(data[k] for k in LABELS if k in data)):
+        if hint := private_hint(value):
+            return private_fields(*hint, origin(item))
+    return None
+
+
 def sensitive(item: Item) -> bool:
-    return protected(item.features) or protected(infer(item.title, item.place))
+    return (
+        bool(private_data(item))
+        or protected(item.features)
+        or protected(infer(item.title, item.place))
+    )
 
 
 def hidden(item: Item) -> bool:
@@ -41,6 +68,8 @@ def hidden(item: Item) -> bool:
 
 
 def public_title(item: Item) -> str:
+    if data := private_data(item):
+        return data.get("kind") or CATEGORIES[data["category"]].title
     if not hidden(item):
         return item.title
     data = item.features if protected(item.features) else infer(item.title, item.place)
@@ -49,12 +78,22 @@ def public_title(item: Item) -> str:
     return kind if kind in category.kinds else category.title
 
 
+def safe_point(value: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"(?:(?:вход|стойка|пост|этаж|зал) *№? *[0-9]{1,2}|[0-9]{1,2} *этаж)",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
 def landmark(value: str) -> bool:
     return bool(
         re.fullmatch(r"[а-яёА-ЯЁa-zA-Z0-9 ,№()/-]{2,80}", value)
         and re.search(r"[а-яёa-z]", value, re.IGNORECASE)
         and len(re.findall(r"\d", value)) <= 6
-        and not SENSITIVE.search(re.sub(r"\bсправа\b", "", value, flags=re.IGNORECASE))
+        and not SENSITIVE.search(value)
         and not re.search(r"подтвержд|выдано|забрали|не знаю|не помню", value, re.IGNORECASE)
     )
 
@@ -88,6 +127,10 @@ def valid_storage(item: Item, storage: str, info: dict[str, str]) -> bool:
             set(info) <= {"point", "campus", "detail", "inventory"}
             and site in CAMPUSES
             and point in points(site)
+            and (
+                not sensitive(item)
+                or (not info.get("inventory") and (not detail or safe_point(detail)))
+            )
             and (landmark(detail) if detail else site not in ("other", "skip") and point != "other")
             and ("inventory" not in info or bool(inventory(info["inventory"])))
         )
@@ -115,10 +158,10 @@ def storage_text(item: Item) -> str:
         parts = [f"сейчас · по словам автора, передано {where}"]
         if site not in ("skip", "other"):
             parts.append(CAMPUSES[site])
-        if info.get("detail"):
+        if info.get("detail") and (not sensitive(item) or safe_point(info["detail"])):
             parts.append(info["detail"])
         text = ", ".join(parts)
-        if "inventory" in info:
+        if "inventory" in info and not sensitive(item):
             text += "\nномер в реестре цу · №" + info["inventory"]
         return text
     detail = "" if hidden(item) else info.get("detail")

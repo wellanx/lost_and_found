@@ -8,10 +8,13 @@ from app.dialogs.menu import HOME, command
 from app.domain.events import Event, Screen
 from app.infrastructure.accounts import accept
 from app.services.catalog import Catalog
+from app.services.photos import Photos, collect
 from app.services.uploads import receive
 
 
-async def dispatch(engine: AsyncEngine, event: Event) -> Screen | None:
+async def dispatch(
+    engine: AsyncEngine, event: Event, photos: Photos | None = None
+) -> Screen | None:
     async with engine.begin() as conn:
         account = await accept(conn, event)
         if account is None:
@@ -39,14 +42,38 @@ async def dispatch(engine: AsyncEngine, event: Event) -> Screen | None:
                 return None
         else:
             screen = await route(catalog, action, step, event.text)
+        original = json.dumps([b.action for b in screen.buttons])
         await conn.execute(
             text("""
             UPDATE user_accounts SET actions=CAST(:buttons AS jsonb),step=:step WHERE id=:id
         """),
             {
-                "buttons": json.dumps([b.action for b in screen.buttons]),
+                "buttons": original,
                 "step": screen.step,
                 "id": actor,
             },
         )
-        return screen
+    if not photos and screen.photo_ref:
+        return Screen("фото временно недоступно.", screen.buttons, screen.step)
+    if photos:
+        previous_step = screen.step
+        screen = await photos.render(engine, actor, screen)
+        if previous_step != screen.step or original != json.dumps(
+            [b.action for b in screen.buttons]
+        ):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("""
+                    UPDATE user_accounts SET actions=CAST(:buttons AS jsonb),step=:new_step
+                    WHERE id=:actor AND step=:step AND actions=CAST(:old AS jsonb)
+                """),
+                    {
+                        "actor": actor,
+                        "step": previous_step,
+                        "new_step": screen.step,
+                        "old": original,
+                        "buttons": json.dumps([b.action for b in screen.buttons]),
+                    },
+                )
+        await collect(photos.store, engine)
+    return screen
