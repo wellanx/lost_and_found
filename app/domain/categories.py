@@ -68,7 +68,6 @@ ROOM = re.compile(r"[a-zа-я]?\d{3,4}", re.IGNORECASE)
 ROOM_END = re.compile(
     r"(?:,\s*|\s+(?:(?:в|из)\s+)?(?:ауд(?:итории)?\.?\s*)?)([a-zа-я]?\d{3,4})$", re.IGNORECASE
 )
-# при совпадении в черновик попадает только тип из справочника
 PRIVATE_HINTS = (
     ("docs", "паспорт", r"\b(?:загран)?паспорт\w*|\bpassport\b"),
     ("docs", "карта москвича", r"\bкарт\w*\s+москвич\w*"),
@@ -99,24 +98,6 @@ PRIVATE_HINTS = (
 )
 SENSITIVE = re.compile("|".join(pattern for _, _, pattern in PRIVATE_HINTS), re.IGNORECASE)
 
-
-def private_hint(value: str) -> tuple[str, str] | None:
-    for category, kind, pattern in PRIVATE_HINTS:
-        if re.search(pattern, value, re.IGNORECASE):
-            return category, kind
-    return None
-
-
-def private_fields(category: str, kind: str, site: str = "") -> dict[str, str]:
-    data = {"category": category, "generated": "yes"}
-    if kind in CATEGORIES[category].kinds and kind != "другое":
-        data["kind"] = kind
-    if site in CAMPUSES:
-        data["campus"] = site
-    return data
-
-
-# порядок важен для кейса от наушников и кабеля для телефона
 HINTS = {
     "кроссовки": r"кросс?ы|кроссовк\w*|кеды",
     "ботинки": r"ботинк\w*",
@@ -137,7 +118,7 @@ HINTS = {
     "зонт": r"зонт\w*",
     "очки": r"очки|очков",
     "бутылка": r"бутыл\w*",
-    "термос": r"термос\w*",
+    "термос": r"термос(?:а|у|ом|е|ы|ов|ам|ами|ах)?",
     "кружка": r"кружк\w*",
     "ланчбокс": r"ланч-?бокс\w*",
     "книга": r"книг\w*",
@@ -148,6 +129,27 @@ HINTS = {
 KIND_CATEGORY = {
     kind: key for key, cat in CATEGORIES.items() for kind in cat.kinds if kind != "другое"
 }
+
+DOCS_WARNING = (
+    "⚠️ **не присылай фото паспортов, карт и пропусков** и не пиши их номера.\n"
+    "потерянный пропуск цу сразу заблокируй в «маяке» (@mayak_support)."
+)
+
+
+def private_hint(value: str) -> tuple[str, str] | None:
+    for category, kind, pattern in PRIVATE_HINTS:
+        if re.search(pattern, value, re.IGNORECASE):
+            return category, kind
+    return None
+
+
+def private_fields(category: str, kind: str, site: str = "") -> dict[str, str]:
+    data = {"category": category}
+    if kind in CATEGORIES[category].kinds and kind != "другое":
+        data["kind"] = kind
+    if site in CAMPUSES:
+        data["campus"] = site
+    return data
 
 
 def normalize_room(value: str) -> str:
@@ -163,16 +165,38 @@ def campus(room: str) -> str:
 
 
 def protected(features: dict[str, str]) -> bool:
-    return features.get("category") in PRIVATE or (
-        features.get("category") == "tech" and features.get("kind") not in POWER
-    )
+    """по решению пользователя жёсткие автоограничения заменены текстовым предупреждением."""
+    return False
+
+
+def is_document_like(value: str, category: str = "", kind: str = "") -> bool:
+    if category == "docs":
+        return True
+    if kind and kind != "другое" and kind in CATEGORIES["docs"].kinds:
+        return True
+    hint = private_hint(value)
+    return bool(hint and hint[0] == "docs")
+
+
+def doc_kind(value: str, features: dict[str, str] | None = None) -> str:
+    """возвращает безопасное название документа без номера, фамилии и прочих реквизитов."""
+    data = features or {}
+    if (k := data.get("kind", "")) and k != "другое" and k in CATEGORIES["docs"].kinds:
+        return k
+    if (hint := private_hint(value)) and hint[0] == "docs" and hint[1]:
+        return hint[1]
+    return "документ / карта"
 
 
 def infer(title: str, room: str) -> dict[str, str]:
-    data = {}
+    data: dict[str, str] = {}
     if site := campus(room):
         data["campus"] = site
-    # «зарядка для телефона» остаётся зарядкой. при двух разных предметах защищаем устройство.
+    if hint := private_hint(title):
+        data["category"] = hint[0]
+        if hint[1]:
+            data["kind"] = hint[1]
+        return data
     for device in ("телефон", "планшет", "ноутбук"):
         match = re.search(rf"\b(?:{HINTS[device]})\b", title, re.IGNORECASE)
         if match and not re.search(r"\b(?:для|от)\s+$", title[: match.start()], re.IGNORECASE):
@@ -181,24 +205,11 @@ def infer(title: str, room: str) -> dict[str, str]:
         if re.search(rf"\b(?:{pattern})\b", title, re.IGNORECASE):
             data.update(category=KIND_CATEGORY[kind], kind=kind)
             break
-    if data.get("kind") in POWER:
-        for pattern, value in (
-            (r"лайтнинг|lightning", "lightning"),
-            (r"(?:usb|type)[ -]?[сc]", "usb-c"),
-            (r"micro[ -]?usb", "micro-usb"),
-        ):
-            if re.search(pattern, title, re.IGNORECASE):
-                data["connector"] = value
-                break
     return data
 
 
 def next_stage(features: dict[str, str]) -> str:
-    if not features.get("category"):
-        return "category"
-    if features["category"] == "tech" and "kind" not in features:
-        return "tech"
-    return "storage" if features.get("campus") else "campus"
+    return "storage" if features.get("category") else "category"
 
 
 @dataclass(frozen=True)
@@ -209,46 +220,45 @@ class Description:
 
 
 def describe(value: str) -> Description | None:
-    title = value.strip().lower()
+    """свободный разбор короткого описания и места без жёстких отказов на обычные фразы."""
+    raw = " ".join(value.strip().split())
+    if not raw or len(raw) > 140:
+        return None
+    title = raw
     room = ""
     if match := ROOM_END.search(title):
         room = normalize_room(match[1])
-        title = title[: match.start()].strip()
-    site = ""
+        title = title[: match.start()].strip(" ,")
+    elif "," in title:
+        left, right = title.rsplit(",", 1)
+        if 2 <= len(left.strip()) <= 95 and 2 <= len(right.strip()) <= 60:
+            title = left.strip()
+            room = right.strip()
+            if ROOM.fullmatch(room):
+                room = normalize_room(room)
+    title = title[:100].strip()
+    if not title:
+        return None
+    data = infer(title.lower(), room)
     for key, pattern in (
-        ("dukat", "дукат[ае]?"),
-        ("ct", "цт|центральн(?:ый|ом) телеграф[е]?"),
-        ("hotel", "кампус[ -]отел[ьея]"),
+        ("dukat", r"\bдукат\w*\b"),
+        ("ct", r"\b(?:цт|центральн\w*\s+телеграф\w*)\b"),
+        ("hotel", r"\bкампус[ -]отел\w*\b"),
     ):
-        if match := re.search(rf"(?:,\s*|\s+(?:в )?)(?:{pattern})$", title):
-            site = key
-            title = title[: match.start()].strip()
+        if re.search(pattern, raw.lower()):
+            data.setdefault("campus", key)
             break
-    if hint := private_hint(value):
-        category, kind = hint
-        data = private_fields(category, kind, campus(room) or site)
-        return Description(kind or CATEGORIES[category].title, "", data)
-    if len(title) > 120:
-        return None
-    data = infer(title, room)
-    if data.get("category") in {"shoes", "clothes"}:
-        size = re.search(
-            r"(?:,?\s+)(?:размер\s+)?([1-9][0-9](?:[.,]5)?|x{0,3}[sl]|m)(?:\s+размер)?$", title
-        )
-        if size:
-            data["size"] = size[1]
-            title = title[: size.start()].rstrip(" ,")
-    if not re.fullmatch(r"[а-яёa-z][а-яёa-z -]{1,99}", title):
-        return None
     color = re.search(
         r"\b(?:бел|ч[её]рн|красн|зел[её]н|сер|ж[её]лт|розов|син|голуб|бежев)(?:ая|ое|ые|ый|ий|яя|ее|ие|ую|юю|ой)\b",
-        title,
+        title.lower(),
     )
-    if color and data.get("category") and not protected(data):
+    if color:
         data["color"] = color.group()
-
-    if site and not data.get("campus"):
-        data["campus"] = site
-    if protected(data):
-        title = data["kind"]
-    return Description(title, room, data)
+    if data.get("category") in {"shoes", "clothes"} and (
+        size := re.search(
+            r"\b(?:размер\s+)?([1-9][0-9](?:[.,]5)?|x{0,3}[sl]|m)(?:\s+размер)?\b",
+            title.lower(),
+        )
+    ):
+        data["size"] = size[1].replace(",", ".")
+    return Description(title, room[:80], data)

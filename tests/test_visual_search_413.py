@@ -1,0 +1,1942 @@
+"""автотесты задачи 4.13 (поиск по фото на подменном эмбеддере, оба направления time ↔ telegram)."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from app.core.settings import Platform, Settings
+from app.domain.dates import moscow_today
+from app.domain.events import Event, Screen
+from app.services.browse import confirm_catalog_delivery
+from app.services.dispatch import dispatch
+from app.services.photos import Photos
+from app.services.visual_search import (
+    VisualSearch,
+    VisualSearchUnavailableError,
+    index_missing_embeddings,
+)
+from app.workers.main import run_once
+from tests.helpers import DIRECTIONS, Session, key, listing_id
+from tests.test_photos import MemoryStore, picture
+
+
+class _Isolated:
+    def __init__(self, conn: AsyncConnection) -> None:
+        self.conn = conn
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[AsyncConnection]:
+        async with self.conn.begin_nested():
+            yield self.conn
+
+    @asynccontextmanager
+    async def connect(self) -> AsyncIterator[AsyncConnection]:
+        yield self.conn
+
+
+class FakeEmbedder:
+    """детерминированный эмбеддер по среднему цвету RGB изображения для тестов без весов."""
+
+    def __init__(
+        self,
+        version: str = "fake-v1",
+        *,
+        fail: bool = False,
+    ) -> None:
+        self._version = version
+        self.fail = fail
+        self.calls: list[Path] = []
+
+    @property
+    def model_version(self) -> str:
+        return self._version
+
+    def embed_path(self, path: Path) -> list[float]:
+        assert path.exists()
+        self.calls.append(path)
+        if self.fail:
+            raise VisualSearchUnavailableError("model offline")
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(path) as img:
+            arr = np.asarray(img.convert("RGB").resize((8, 8)), dtype=np.float32)
+        r = float(arr[:, :, 0].mean())
+        g = float(arr[:, :, 1].mean())
+        b = float(arr[:, :, 2].mean())
+        # переводим цвет в выразительный 3D-вектор (единичной длины)
+        vec = [r / 255.0 + 0.01, g / 255.0 + 0.01, b / 255.0 + 0.01]
+        norm = (vec[0] ** 2 + vec[1] ** 2 + vec[2] ** 2) ** 0.5
+        return [v / norm for v in vec]
+
+
+async def _send(
+    db: AsyncEngine,
+    platform: Platform,
+    actor: str,
+    chat: str,
+    photos: Photos | None,
+    visual: VisualSearch | None,
+    text_msg: str = "",
+    *,
+    action: str = "",
+    files: tuple[str, ...] = (),
+    album: str = "",
+    unsupported: bool = False,
+) -> Screen | None:
+    ev = Event(
+        platform,
+        actor,
+        chat,
+        uuid4().hex,
+        text_msg,
+        action=action,
+        files=files,
+        album=album,
+        unsupported=unsupported,
+    )
+    return await dispatch(db, ev, photos, visual)
+
+
+async def _publish_found_with_photos(
+    db: AsyncEngine,
+    platform: Platform,
+    actor: str,
+    chat: str,
+    photos: Photos,
+    description: str,
+    files: tuple[str, ...],
+) -> int:
+    s1 = await _send(db, platform, actor, chat, photos, None, description, files=files)
+    assert s1 is not None
+    if s1.step.startswith("fcat:"):
+        s1 = await _send(db, platform, actor, chat, photos, None, action=key(s1, "🎒 сумки"))
+        assert s1 is not None
+    s2 = await _send(db, platform, actor, chat, photos, None, action=key(s1, "сегодня"))
+    assert s2 is not None
+    s3 = await _send(db, platform, actor, chat, photos, None, action=key(s2, "у меня"))
+    assert s3 is not None
+    return listing_id(s3)
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_413_visual_search_ranking_album_campus_pagination_and_exclusions(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """полный сценарий 4.13: вход кнопкой/сразу фото, порядок по сходству без дней, альбом, корпус, >10, исключения."""
+    raw_imgs = {
+        "red": picture("red"),
+        "orange": picture("#f07814"),
+        "green": picture("green"),
+        "blue": picture("blue"),
+        "purple": picture("#b428d2"),
+        "dark_red": picture("#be1e1e"),
+    }
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    embedder = FakeEmbedder("fake-v1")
+    visual = VisualSearch(embedder, threshold=0.80, max_results=50)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author_actor = uuid4().hex
+            author_chat = "chat-author"
+            seeker_actor = uuid4().hex
+            seeker_chat = "chat-seeker"
+
+            # 1) создаём каталог:
+            # - exact_old: чисто красный (лучшее сходство, но старая дата 5 дней назад!) в Дукате
+            exact_old = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "сумка красная, B528", ("red",)
+            )
+            # - album_id: альбом [blue, dark_red] — совпадение ТОЛЬКО по 2-му кадру, в ЦТ
+            album_id = await _publish_found_with_photos(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                "рюкзак с чехлом, N301",
+                ("blue", "dark_red"),
+            )
+            # - mid_today: оранжевый (среднее сходство, но дата сегодня!) в Дукате
+            mid_today = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "папка оранжевая, B511", ("orange",)
+            )
+            # - distractor: синий (ниже порога)
+            distractor = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "синий рюкзак, B528", ("blue",)
+            )
+            # - excluded_archived, excluded_hidden, excluded_returned: красные, но не active
+            ex_arch = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "архив красный, B528", ("red",)
+            )
+            ex_hid = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "скрыт красный, B528", ("red",)
+            )
+            ex_ret = await _publish_found_with_photos(
+                db, source, author_actor, author_chat, photos, "возврат красный, B528", ("red",)
+            )
+            # - excluded_lost: пропажа (kind='lost') с красным фото — не должна попадать в поиск по фото!
+            l_start = await _send(db, source, author_actor, author_chat, photos, visual, "ищу")
+            assert l_start is not None
+            # убеждаемся, что на шаге 1 «ищу» есть кнопка «📷 по фото»
+            assert any(b.action == "l:photo" and "по фото" in b.label for b in l_start.buttons)
+            l_cat = await _send(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                visual,
+                action=key(l_start, "🎒 сумки"),
+            )
+            assert l_cat is not None
+            l_res = await _send(
+                db, source, author_actor, author_chat, photos, visual, action=key(l_cat, "не помню")
+            )
+            assert l_res is not None
+            l_pub = await _send(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                visual,
+                action=key(l_res, "выложить ищу"),
+            )
+            assert l_pub is not None
+            # фото на шаге ldesc: сохраняет прежнее поведение публикации пропажи!
+            l_with_pic = await _send(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                visual,
+                "потерял красную сумку, B528",
+                files=("red",),
+            )
+            assert l_with_pic is not None and l_with_pic.step.startswith("lpub:")
+            l_done = await _send(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                visual,
+                action=key(l_with_pic, "✅ выложить"),
+            )
+            assert l_done is not None
+            ex_lost = listing_id(l_done)
+
+            # добавим ещё 9 красных находок (чтобы всего >10 и проверить «показать ещё»)
+            extra_dukat = [
+                await _publish_found_with_photos(
+                    db,
+                    source,
+                    author_actor,
+                    author_chat,
+                    photos,
+                    f"оранжевый рюкзак {i}, B51{i}",
+                    ("orange",),
+                )
+                for i in range(1, 6)
+            ]
+            extra_ct = [
+                await _publish_found_with_photos(
+                    db,
+                    source,
+                    author_actor,
+                    author_chat,
+                    photos,
+                    f"оранжевая сумка {i}, N31{i}",
+                    ("orange",),
+                )
+                for i in range(1, 5)
+            ]
+
+            # меняем даты: exact_old старее всех (5 дней назад), mid_today — сегодня
+            today = moscow_today()
+            await conn.execute(
+                text("UPDATE listings SET found_on=:d WHERE id=:id"),
+                {"d": today - timedelta(days=5), "id": exact_old},
+            )
+            await conn.execute(
+                text("UPDATE listings SET found_on=:d WHERE id=:id"),
+                {"d": today - timedelta(days=3), "id": album_id},
+            )
+            await conn.execute(
+                text("UPDATE listings SET status='archived' WHERE id=:id"), {"id": ex_arch}
+            )
+            await conn.execute(
+                text("UPDATE listings SET status='hidden' WHERE id=:id"), {"id": ex_hid}
+            )
+            await conn.execute(
+                text("UPDATE listings SET status='returned' WHERE id=:id"), {"id": ex_ret}
+            )
+
+            # фоновая индексация через index_missing_embeddings (используя тот же изолированный engine)
+            indexed = await index_missing_embeddings(db, store, embedder, limit=50)
+            assert indexed >= 14  # все активные found-фото (включая оба кадра альбома)
+
+            # запишем baseline 4.12 у искателя, чтобы убедиться, что поиск по фото не сбрасывает счётчик новых
+            s_seeker = Session(db, target, seeker_actor)
+            s_all = await s_seeker.send("все потеряшки")
+            if s_all.stream and s_all.stream.seen_baseline:
+                await confirm_catalog_delivery(
+                    db,
+                    target,
+                    seeker_actor,
+                    list(s_all.stream.card_ids),
+                    s_all.stream.seen_baseline,
+                )
+            fresh_after_base = await _publish_found_with_photos(
+                db,
+                source,
+                author_actor,
+                author_chat,
+                photos,
+                "зелёный термос новый, B528",
+                ("green",),
+            )
+            await index_missing_embeddings(db, store, embedder, limit=10)
+
+            s3_keys_before = set(store.objects)
+            drafts_before = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_before = await conn.scalar(text("SELECT count(*) FROM listings"))
+            subs_before = await conn.scalar(text("SELECT count(*) FROM subscriptions"))
+
+            # 2) сценарий через кнопку «📷 по фото» -> подсказка -> отправка фото
+            step1 = await _send(db, target, seeker_actor, seeker_chat, photos, visual, "ищу")
+            assert step1 is not None and step1.step == "lcat"
+            prompt = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=key(step1, "📷 по фото"),
+            )
+            assert prompt is not None and prompt.step == "lphoto"
+            assert "от 1 до 3 фото" in prompt.text
+            assert "поисковые фото не попадут в каталог" in prompt.text
+            assert "не отправляй документы, пропуска и карты" in prompt.text
+            assert [b.action for b in prompt.buttons] == ["lost", "home"]
+
+            # отправляем красное фото как альбом из 2 кадров (2-й кадр должен игнорироваться!)
+            album_tag = f"vis-{uuid4().hex[:8]}"
+            res = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                files=("red",),
+                album=album_tag,
+            )
+            dup_frame = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                files=("red",),
+                album=album_tag,
+            )
+            assert dup_frame is None  # 2-й кадр поискового альбома не создал черновик!
+
+            assert res is not None and res.stream is not None
+            assert res.stream.track_seen is False
+            assert "похожие находки" in res.messages[0].text
+            # 12 совпадений (exact_old, album_id, mid_today + 5 extra_dukat + 4 extra_ct) -> первая порция 10
+            assert len(res.stream.card_ids) == 10
+            # первыми идут самые похожие (exact_old с датой -5 дней и album_id по 2-му кадру с датой -3 дня)
+            # раньше более свежих оранжевых (дата сегодня)!
+            assert res.stream.card_ids[0] == exact_old
+            assert res.stream.card_ids[1] == album_id
+            assert len(set(res.stream.card_ids)) == len(res.stream.card_ids)
+            # исключённые записи не попали в выдачу
+            for bad in (distractor, ex_arch, ex_hid, ex_ret, ex_lost, fresh_after_base):
+                assert bad not in res.stream.card_ids
+            # разделителей дней НЕТ (только header + 10 карточек + footer = 12 сообщений)
+            assert len(res.messages) == 12
+            cards = res.messages[1:-1]
+            assert all(c.listing_id is not None for c in cards)
+            # календарная дата на карточке осталась, у альбома есть кнопка «ещё фото · 2» и in_place=True
+            assert all("📅 " in c.text and c.in_place is True for c in cards)
+            album_card = next(c for c in cards if c.listing_id == album_id)
+            assert any("ещё фото · 2" in b.label for b in album_card.buttons)
+            # подвал содержит показать ещё, корпуса, другое фото, поиск по категории, в меню
+            footer_actions = [b.action for b in res.buttons]
+            assert any(":more:" in a for a in footer_actions)
+            assert any(":campus:dukat" in a for a in footer_actions)
+            assert any(":campus:ct" in a for a in footer_actions)
+            assert (
+                "l:photo" in footer_actions
+                and "lost" in footer_actions
+                and "home" in footer_actions
+            )
+
+            # «показать ещё» перепроверяет статус: снимем один из оставшихся до нажатия «показать ещё»
+            # и проверим, что он не попадёт во 2-ю порцию
+            all_orange = [*extra_dukat, *extra_ct, mid_today]
+            unshown = [x for x in all_orange if x not in res.stream.card_ids]
+            assert len(unshown) == 2
+            await conn.execute(
+                text("UPDATE listings SET status='archived' WHERE id=:id"), {"id": unshown[0]}
+            )
+            page2 = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=key(res, "показать ещё 2"),
+            )
+            assert page2 is not None and page2.stream is not None
+            assert list(page2.stream.card_ids) == [unshown[1]]
+
+            # 3) фильтр корпуса в визуальной выдаче сохраняет порядок по сходству!
+            only_ct = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=next(b.action for b in page2.buttons if b.action.endswith(":campus:ct")),
+            )
+            assert only_ct is not None and only_ct.stream is not None
+            assert "похожие находки · цт" in only_ct.messages[0].text
+            # в ЦТ первым идёт album_id (dark_red, -3 дня), затем оранжевые ЦТ (сегодня)!
+            assert only_ct.stream.card_ids[0] == album_id
+            assert exact_old not in only_ct.stream.card_ids
+
+            back_all = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=next(b.action for b in only_ct.buttons if b.action.endswith(":campus:all")),
+            )
+            assert back_all is not None and back_all.stream is not None
+            assert back_all.stream.card_ids[0] == exact_old
+            assert back_all.stream.card_ids[1] == album_id
+
+            # 4) снимок сразу на шаге 1 «🔎 ищу» (step == "lcat") тоже запускает поиск по фото
+            lcat_again = await _send(db, target, seeker_actor, seeker_chat, photos, visual, "ищу")
+            assert lcat_again is not None and lcat_again.step == "lcat"
+            direct = await _send(
+                db, target, seeker_actor, seeker_chat, photos, visual, files=("red",)
+            )
+            assert direct is not None and direct.stream is not None
+            assert direct.stream.card_ids[0] == exact_old
+
+            # в time без кнопок проверим нумерацию подвала визуального поиска и открытие по №
+            if target == "time":
+                numbered = direct.numbered()
+                assert "1. показать ещё" in numbered
+                assert "другое фото" in numbered and "поиск по категории" in numbered
+                opened = await _send(
+                    db, target, seeker_actor, seeker_chat, photos, visual, f"№{exact_old}"
+                )
+                assert opened is not None and f"№{exact_old}" in opened.text
+
+            # 5) приватность и отсутствие побочных эффектов:
+            # S3, drafts, listings, subscriptions не изменились; все временные файлы удалены; счётчик 4.12 цел!
+            assert set(store.objects) == s3_keys_before
+            assert await conn.scalar(text("SELECT count(*) FROM drafts")) == drafts_before
+            assert await conn.scalar(text("SELECT count(*) FROM listings")) == listings_before
+            assert await conn.scalar(text("SELECT count(*) FROM subscriptions")) == subs_before
+            assert all(not p.exists() for p in embedder.calls)
+            choice_412 = await s_seeker.send("все потеряшки")
+            assert choice_412.step == "latest_choice" and "появилась 1 находка" in choice_412.text
+
+            # 6) переход после поиска по фото к публикации «ищу» просит фото заново (не тащит поисковое!)
+            cat_btn = await _send(
+                db, target, seeker_actor, seeker_chat, photos, visual, action="lost"
+            )
+            assert cat_btn is not None
+            d_step = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=key(cat_btn, "🎒 сумки"),
+            )
+            assert d_step is not None
+            res_step = await _send(
+                db, target, seeker_actor, seeker_chat, photos, visual, action=key(d_step, "сегодня")
+            )
+            assert res_step is not None
+            pub_form = await _send(
+                db,
+                target,
+                seeker_actor,
+                seeker_chat,
+                photos,
+                visual,
+                action=key(res_step, "выложить ищу"),
+            )
+            assert pub_form is not None and "фото прикреплено" not in pub_form.text
+            assert "прикрепи его" in pub_form.text
+            await _send(db, target, seeker_actor, seeker_chat, photos, visual, "меню")
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize("platform", ["telegram", "time"])
+async def test_413_doc_block_errors_no_matches_versioning_and_worker_indexing(
+    engine: AsyncEngine, platform: Platform
+) -> None:
+    """документ до вектора, нет совпадений vs недоступность модели vs битый файл, смена версии, воркер."""
+    raw_imgs = {
+        "red": picture("red"),
+        "blue": picture("blue"),
+        "corrupt": b"not-an-image-bytes",
+    }
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    emb_v1 = FakeEmbedder("model-v1")
+    vis_v1 = VisualSearch(emb_v1, threshold=0.95)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            actor = uuid4().hex
+            chat = "chat-413-err"
+
+            # создадим одну синюю находку
+            blue_id = await _publish_found_with_photos(
+                db, platform, actor, chat, photos, "синяя бутылка, B528", ("blue",)
+            )
+            # 1) фоновая индексация через worker.run_once
+            cyc = await run_once(
+                db,
+                AsyncMock(),
+                Settings(),
+                run_maint=False,
+                photo_store=store,
+                visual=vis_v1,
+            )
+            assert cyc.embeddings_indexed == 1
+
+            # 2) защита документа/пропуска ДО вычисления вектора
+            calls_before = len(emb_v1.calls)
+            step1 = await _send(db, platform, actor, chat, photos, vis_v1, "ищу")
+            assert step1 is not None
+            doc_block = await _send(
+                db,
+                platform,
+                actor,
+                chat,
+                photos,
+                vis_v1,
+                "пропуск цу потерял",
+                files=("red",),
+            )
+            assert doc_block is not None
+            assert len(emb_v1.calls) == calls_before  # вектор НЕ вычислялся!
+            assert "документы, пропуска и карты не ищем по фото" in doc_block.text
+            assert "удалю" not in doc_block.text and "удалил" not in doc_block.text
+            assert any(b.action == "l:cat:docs" for b in doc_block.buttons)
+
+            # 3) нет убедительных совпадений (красный vs синий < 0.95)
+            no_match = await _send(db, platform, actor, chat, photos, vis_v1, files=("red",))
+            assert no_match is not None and not no_match.messages
+            assert "похожих находок не нашлось" in no_match.text
+            assert [b.action for b in no_match.buttons] == ["l:photo", "lost", "home"]
+
+            # 4) ошибка чтения файла (битые байты и unsupported) != «похожих находок не нашлось»
+            await _send(db, platform, actor, chat, photos, vis_v1, action="l:photo")
+            bad_bytes = await _send(db, platform, actor, chat, photos, vis_v1, files=("corrupt",))
+            assert bad_bytes is not None
+            assert "не удалось прочитать файл" in bad_bytes.text
+            assert "похожих находок не нашлось" not in bad_bytes.text
+
+            bad_fmt = await _send(db, platform, actor, chat, photos, vis_v1, unsupported=True)
+            assert bad_fmt is not None
+            assert "не удалось прочитать файл" in bad_fmt.text
+
+            # 5) недоступность модели (visual=None и исключение эмбеддера) — отдельное сообщение,
+            #    временный файл всё равно удалён, а обычный поиск и публикация работают!
+            unavail_none = await _send(db, platform, actor, chat, photos, None, files=("blue",))
+            assert unavail_none is not None
+            assert "поиск по фото временно недоступен" in unavail_none.text
+            assert "похожих находок не нашлось" not in unavail_none.text
+
+            emb_broken = FakeEmbedder("model-v1", fail=True)
+            vis_broken = VisualSearch(emb_broken, threshold=0.95)
+            unavail_err = await _send(
+                db, platform, actor, chat, photos, vis_broken, files=("blue",)
+            )
+            assert unavail_err is not None
+            assert "поиск по фото временно недоступен" in unavail_err.text
+            assert len(emb_broken.calls) == 1 and not emb_broken.calls[0].exists()
+
+            # обычная публикация и текстовый поиск работают при visual=None!
+            text_search = await _send(db, platform, actor, chat, photos, None, "ищу")
+            assert text_search is not None
+            found_text = await _send(db, platform, actor, chat, photos, None, "бутылка")
+            assert found_text is not None and f"№{blue_id}" in found_text.text
+            # фото с главного экрана всё ещё запускает сценарий «нашёл», а не поиск по фото!
+            await _send(db, platform, actor, chat, photos, vis_v1, "меню")
+            home_photo = await _send(
+                db, platform, actor, chat, photos, vis_v1, "красный термос, B528", files=("red",)
+            )
+            assert home_photo is not None and home_photo.step.startswith("fdate:")
+
+            # 6) смена версии модели: векторы model-v1 не сравниваются с model-v2 до переиндексации
+            emb_v2 = FakeEmbedder("model-v2")
+            vis_v2 = VisualSearch(emb_v2, threshold=0.95)
+            await _send(db, platform, actor, chat, photos, vis_v2, action="l:photo")
+            before_reindex = await _send(db, platform, actor, chat, photos, vis_v2, files=("blue",))
+            assert (
+                before_reindex is not None and "похожих находок не нашлось" in before_reindex.text
+            )
+
+            reindexed = await index_missing_embeddings(db, store, emb_v2, limit=20)
+            assert reindexed == 1
+            await _send(db, platform, actor, chat, photos, vis_v2, action="l:photo")
+            after_reindex = await _send(db, platform, actor, chat, photos, vis_v2, files=("blue",))
+            assert after_reindex is not None and after_reindex.stream is not None
+            assert list(after_reindex.stream.card_ids) == [blue_id]
+
+            # 7) при изменении фото (digest) старый вектор игнорируется и переиндексируется в фоне
+            obj_key = await conn.scalar(
+                text("SELECT object_key FROM listing_photos WHERE listing_id=:id"),
+                {"id": blue_id},
+            )
+            assert obj_key is not None
+            from app.domain.photos import prepare
+
+            red_photo = prepare(raw_imgs["red"])
+            await store.put(str(obj_key), red_photo)
+            await conn.execute(
+                text("UPDATE listing_photos SET digest=:d WHERE object_key=:k"),
+                {"d": red_photo.digest, "k": obj_key},
+            )
+            await _send(db, platform, actor, chat, photos, vis_v2, action="l:photo")
+            stale_hit = await _send(db, platform, actor, chat, photos, vis_v2, files=("blue",))
+            assert stale_hit is not None and "похожих находок не нашлось" in stale_hit.text
+            assert await index_missing_embeddings(db, store, emb_v2, limit=20) == 1
+            await _send(db, platform, actor, chat, photos, vis_v2, action="l:photo")
+            updated_hit = await _send(db, platform, actor, chat, photos, vis_v2, files=("red",))
+            assert updated_hit is not None and updated_hit.stream is not None
+            assert list(updated_hit.stream.card_ids) == [blue_id]
+        finally:
+            await tx.rollback()
+
+
+def _load_real_eval_samples() -> tuple[Path, str, float, dict[str, bytes]] | None:
+    import json
+
+    siglip_path = Path(".local/models/siglip2-base/vision_model.onnx")
+    dino_path = Path(".local/models/dinov2-small/model.onnx")
+    if siglip_path.is_file():
+        model_path, version, threshold = siglip_path, "siglip2-base-v1", 0.79
+    elif dino_path.is_file():
+        model_path, version, threshold = dino_path, "dinov2-small-v1", 0.55
+    else:
+        return None
+    cal_manifest = Path(".local/eval_413/manifest.json")
+    if not cal_manifest.is_file():
+        return None
+    manifest = json.loads(cal_manifest.read_text(encoding="utf-8"))
+    pair_a = manifest["cal_pairs"][6]
+    pair_b = manifest["cal_pairs"][11]
+    neg = manifest["cal_negatives"][0]
+    return (
+        model_path,
+        version,
+        threshold,
+        {
+            "a_cat": Path(pair_a["catalog"]).read_bytes(),
+            "a_qry": Path(pair_a["query"]).read_bytes(),
+            "b_cat": Path(pair_b["catalog"]).read_bytes(),
+            "neg_qry": Path(neg["query"]).read_bytes(),
+        },
+    )
+
+
+async def test_413_real_onnx_embedder_end_to_end(engine: AsyncEngine) -> None:
+    """проверяет реальную локальную модель (siglip2-base или dinov2-small) через PostgreSQL и dispatch."""
+    loaded = _load_real_eval_samples()
+    if loaded is None:
+        pytest.skip("локальные веса модели или учебные фото .local/eval_413 отсутствуют")
+
+    from app.services.visual_search import OnnxVisionEmbedder
+
+    model_path, version, threshold, file_map = loaded
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: file_map[ref]))
+    embedder = OnnxVisionEmbedder(model_path, version)
+    visual = VisualSearch(embedder, threshold=threshold)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author, seeker = uuid4().hex, uuid4().hex
+
+            id_a = await _publish_found_with_photos(
+                db, "telegram", author, "c-a", photos, "вещь альфа, B528", ("a_cat",)
+            )
+            id_b = await _publish_found_with_photos(
+                db, "time", author, "c-b", photos, "вещь бета, N301", ("b_cat",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 2
+
+            await _send(db, "time", seeker, "c-s", photos, visual, action="l:photo")
+            hit = await _send(db, "time", seeker, "c-s", photos, visual, files=("a_qry",))
+            assert hit is not None and hit.stream is not None
+            assert hit.stream.card_ids[0] == id_a and id_b not in hit.stream.card_ids
+
+            await _send(db, "time", seeker, "c-s", photos, visual, action="l:photo")
+            miss = await _send(db, "time", seeker, "c-s", photos, visual, files=("neg_qry",))
+            assert miss is not None and "похожих находок не нашлось" in miss.text
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_414_best_matching_frame_tie_break_gallery_campus_pagination_and_deletion(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """4.14: выбор лучшего кадра, равенство -> ранний, галерея, 2 поиска одной вещи, корпус, пагинация, удаление."""
+    from app.domain.photos import prepare
+    from app.services.ops import emergency_hide_photo
+
+    raw_imgs = {
+        "red": picture("red"),
+        "green": picture("green"),
+        "blue": picture("blue"),
+        "orange": picture("#f07814"),
+        "dark_red": picture("#c42020"),
+    }
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    embedder = FakeEmbedder("fake-414")
+    visual = VisualSearch(embedder, threshold=0.80, max_results=50)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author_actor = uuid4().hex
+            seeker_actor = uuid4().hex
+
+            # 3-кадровый альбом: [blue, green, red] в ЦТ -> по red совпадёт 3-й кадр, по green — 2-й
+            three_id = await _publish_found_with_photos(
+                db,
+                source,
+                author_actor,
+                "c-a",
+                photos,
+                "термос три фото, N301",
+                ("blue", "green", "red"),
+            )
+            # 2-кадровый альбом: [blue, dark_red] в Дукате -> по red совпадёт 2-й кадр
+            two_id = await _publish_found_with_photos(
+                db,
+                source,
+                author_actor,
+                "c-a",
+                photos,
+                "кружка два фото, B528",
+                ("blue", "dark_red"),
+            )
+            # равенство сходства: два одинаковых red-кадра -> выбирается более ранний (1-й) кадр
+            tie_id = await _publish_found_with_photos(
+                db, source, author_actor, "c-a", photos, "сумка одинаковые, B511", ("red", "red")
+            )
+            # добавим ещё 9 оранжевых (чтобы проверить сохранение кадра на 2-й порции «показать ещё»)
+            orange_ids: list[int] = []
+            for idx in range(9):
+                orange_ids.append(
+                    await _publish_found_with_photos(
+                        db,
+                        source,
+                        author_actor,
+                        "c-a",
+                        photos,
+                        f"папка оранжевая {idx}, B528",
+                        ("blue", "orange"),
+                    )
+                )
+
+            assert await index_missing_embeddings(db, store, embedder, limit=50) == 3 + 2 + 2 + 18
+
+            # 1) поиск по red: three_id -> кадр 3, two_id -> кадр 2, tie_id -> кадр 1
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            res1 = await _send(db, target, seeker_actor, "c-s", photos, visual, files=("red",))
+            assert res1 is not None and res1.stream is not None
+            cards1 = {c.listing_id: c for c in res1.messages[1:-1] if c.listing_id is not None}
+            assert cards1[three_id].photo_ref == (three_id, 1, 3)
+            assert cards1[three_id].image == prepare(raw_imgs["red"]).full
+            assert cards1[two_id].photo_ref == (two_id, 1, 2)
+            assert cards1[two_id].image == prepare(raw_imgs["dark_red"]).full
+            assert cards1[tie_id].photo_ref == (tie_id, 1, 1)
+            assert cards1[tie_id].image == prepare(raw_imgs["red"]).full
+
+            # проверка длины всех callback_data / action (<= 64)
+            for msg in res1.messages:
+                assert all(len(b.action.encode()) <= 64 for b in msg.buttons)
+
+            # 2-кадровый альбом со стартом со 2-го: «ещё фото · 2» открывает 1-й кадр, «назад» возвращает 2-й!
+            more_two_act = key(cards1[two_id], "ещё фото · 2")
+            assert more_two_act == f"view:{two_id}:1:1:i2"
+            gal_two = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=more_two_act
+            )
+            assert gal_two is not None
+            assert gal_two.photo_ref == (two_id, 1, 1)
+            assert gal_two.image == prepare(raw_imgs["blue"]).full
+            assert "фото 1 из 2" in gal_two.text
+            back_two = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(gal_two, "назад")
+            )
+            assert back_two is not None
+            assert back_two.photo_ref == (two_id, 1, 2)
+            assert back_two.image == prepare(raw_imgs["dark_red"]).full
+
+            # 3-кадровый альбом со стартом с 3-го: обходим все кадры 1 -> 2 -> 3, «назад» возвращает 3-й!
+            more_three_act_s1 = key(cards1[three_id], "ещё фото · 3")
+            assert more_three_act_s1 == f"view:{three_id}:1:1:i3"
+            g1 = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=more_three_act_s1
+            )
+            assert g1 is not None and g1.photo_ref == (three_id, 1, 1) and "фото 1 из 3" in g1.text
+            g2 = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(g1, "ещё фото")
+            )
+            assert g2 is not None and g2.photo_ref == (three_id, 1, 2) and "фото 2 из 3" in g2.text
+            g3 = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(g2, "ещё фото")
+            )
+            assert g3 is not None and g3.photo_ref == (three_id, 1, 3) and "фото 3 из 3" in g3.text
+            b_three = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(g1, "назад")
+            )
+            assert b_three is not None and b_three.photo_ref == (three_id, 1, 3)
+            assert b_three.image == prepare(raw_imgs["red"]).full
+
+            # 2) «показать ещё 2» сохраняет выбор 2-го кадра для оставшихся оранжевых находок!
+            page2 = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(res1, "показать ещё 2")
+            )
+            assert (
+                page2 is not None and page2.stream is not None and len(page2.stream.card_ids) == 2
+            )
+            for sub in page2.messages[1:-1]:
+                assert sub.listing_id in orange_ids
+                assert sub.photo_ref == (sub.listing_id, 1, 2)
+                assert sub.image == prepare(raw_imgs["orange"]).full
+
+            # 3) смена корпуса ЦТ и сброс «все корпуса» сохраняют выбранные кадры
+            only_ct = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                action=next(b.action for b in page2.buttons if b.action.endswith(":campus:ct")),
+            )
+            assert only_ct is not None and only_ct.stream is not None
+            assert list(only_ct.stream.card_ids) == [three_id]
+            assert only_ct.messages[1].photo_ref == (three_id, 1, 3)
+            assert only_ct.messages[1].image == prepare(raw_imgs["red"]).full
+
+            back_all = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                action=next(b.action for b in only_ct.buttons if b.action.endswith(":campus:all")),
+            )
+            assert back_all is not None and back_all.stream is not None
+            cards_all = {
+                c.listing_id: c for c in back_all.messages[1:-1] if c.listing_id is not None
+            }
+            assert cards_all[three_id].photo_ref == (three_id, 1, 3)
+            assert cards_all[two_id].photo_ref == (two_id, 1, 2)
+            assert cards_all[tie_id].photo_ref == (tie_id, 1, 1)
+
+            # 4) второй поиск того же three_id по green -> 2-й кадр (:i2), но старая кнопка первого поиска (:i3)
+            #    по-прежнему возвращает 3-й кадр!
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            res2 = await _send(db, target, seeker_actor, "c-s", photos, visual, files=("green",))
+            assert res2 is not None and res2.stream is not None
+            card_s2 = next(c for c in res2.messages[1:-1] if c.listing_id == three_id)
+            assert card_s2.photo_ref == (three_id, 1, 2)
+            assert card_s2.image == prepare(raw_imgs["green"]).full
+            more_three_act_s2 = key(card_s2, "ещё фото · 3")
+            assert more_three_act_s2 == f"view:{three_id}:1:1:i2"
+
+            # открываем галерею с первой карточки (:i3) и возвращаемся -> 3-й кадр
+            g_old = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=more_three_act_s1
+            )
+            assert g_old is not None
+            r_old = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(g_old, "назад")
+            )
+            assert r_old is not None and r_old.photo_ref == (three_id, 1, 3)
+            # открываем галерею со второй карточки (:i2) и возвращаемся -> 2-й кадр
+            g_new = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=more_three_act_s2
+            )
+            assert g_new is not None
+            r_new = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(g_new, "назад")
+            )
+            assert r_new is not None and r_new.photo_ref == (three_id, 1, 2)
+
+            # возврат после действия «это моя вещь» тоже сохраняет выбранный кадр!
+            claim_btn = key(card_s2, "это моя вещь")
+            claimed = await _send(db, target, seeker_actor, "c-s", photos, visual, action=claim_btn)
+            assert claimed is not None and "запрос" in claimed.text
+            after_claim = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=key(claimed, "назад")
+            )
+            assert after_claim is not None and after_claim.photo_ref == (three_id, 1, 2)
+
+            # вне визуального поиска (обычный каталог и поиск по тексту) three_id по-прежнему открывается с 1-го кадра
+            regular = await _send(db, target, seeker_actor, "c-s", photos, visual, "все потеряшки")
+            assert regular is not None
+            if regular.step == "latest_choice":
+                regular = await _send(
+                    db, target, seeker_actor, "c-s", photos, visual, action="latest:all"
+                )
+            assert regular is not None and regular.messages
+            reg_ct = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                action=next(b.action for b in regular.buttons if b.action.endswith(":campus:ct")),
+            )
+            assert reg_ct is not None and reg_ct.messages
+            reg_card = next(c for c in reg_ct.messages if c.listing_id == three_id)
+            assert reg_card.photo_ref == (three_id, 1, 1)
+            assert reg_card.image == prepare(raw_imgs["blue"]).full
+            direct_open = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, f"№{three_id}"
+            )
+            assert direct_open is not None
+            assert direct_open.photo_ref == (three_id, 1, 1)
+            assert direct_open.image == prepare(raw_imgs["blue"]).full
+
+            # 5) удаление 3-го кадра (emergency_hide_photo): старая кнопка (:i3) открывает доступный кадр актуальной версии!
+            key3 = await conn.scalar(
+                text("SELECT object_key FROM listing_photos WHERE listing_id=:id AND position=3"),
+                {"id": three_id},
+            )
+            assert key3 is not None
+            assert await emergency_hide_photo(conn, str(key3)) is True
+            after_del = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=more_three_act_s1
+            )
+            assert after_del is not None
+            assert "карточка изменилась" in after_del.text
+            assert after_del.photo_ref == (three_id, 2, 1)
+            assert after_del.image == prepare(raw_imgs["blue"]).full
+            assert any("ещё фото · 2" in b.label for b in after_del.buttons)
+
+            # удаление всех оставшихся фото -> фото убирается (strip_photo=True)
+            for pos in (1, 2):
+                k = await conn.scalar(
+                    text(
+                        "SELECT object_key FROM listing_photos WHERE listing_id=:id AND position=:p"
+                    ),
+                    {"id": three_id, "p": pos},
+                )
+                assert k is not None
+                await emergency_hide_photo(conn, str(k))
+            no_pic = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action=f"open:{three_id}:i3"
+            )
+            assert no_pic is not None
+            assert no_pic.photo_ref is None and no_pic.image is None and no_pic.strip_photo is True
+            assert not any("фото" in b.label for b in no_pic.buttons)
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_415_multi_photo_query_pairs_limits_partial_repeats_cancel_and_doc_last_frame(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """4.15: 3-й кадр запроса x 2-й кадр находки, 1/2/4 фото, повторы, поздний кадр, частичный сбой, отмена, «пропуск»."""
+    import asyncio
+    import json
+
+    from app.adapters import time as time_adapter
+    from app.domain.photos import prepare
+
+    raw_imgs = {
+        "blue": picture("blue"),
+        "green": picture("green"),
+        "red": picture("red"),
+        "orange": picture("#f07814"),
+        "corrupt": b"not-a-valid-image",
+    }
+    fetch_calls: list[str] = []
+
+    async def tracked_fetch(ref: str) -> bytes:
+        fetch_calls.append(ref)
+        return raw_imgs[ref]
+
+    store = MemoryStore()
+    photos = Photos(store, tracked_fetch)
+    embedder = FakeEmbedder("fake-415")
+    visual = VisualSearch(embedder, threshold=0.92, max_results=50)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author_actor = uuid4().hex
+            seeker_actor = uuid4().hex
+
+            # находка с альбомом [blue, red] — совпадение по 2-му кадру (red)
+            target_id = await _publish_found_with_photos(
+                db, source, author_actor, "c-a", photos, "термос с чехлом, B528", ("blue", "red")
+            )
+            # отвлекающая находка с синим и зелёным (ниже порога 0.92 для red)
+            other_id = await _publish_found_with_photos(
+                db, source, author_actor, "c-a", photos, "папка синяя, N301", ("orange",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=20) == 3
+
+            s3_before = set(store.objects)
+            drafts_before = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_before = await conn.scalar(text("SELECT count(*) FROM listings"))
+
+            # 1) 3-кадровый запрос [green, orange, red] где только 3-й кадр (red) совпадает со 2-м кадром target_id
+            #    (слабые ракурсы green/orange не должны обнулить совпадение, но orange совпадёт с other_id ->
+            #     используем порог и кадры так, чтобы только red совпал с target_id!)
+            await conn.execute(
+                text("UPDATE listings SET status='archived' WHERE id=:id"), {"id": other_id}
+            )
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            alb3 = f"alb3-{uuid4().hex[:8]}"
+            ev3 = Event(
+                target,
+                seeker_actor,
+                "c-s",
+                uuid4().hex,
+                files=("green", "orange", "red"),
+                album=alb3 if target == "telegram" else None,
+                extra_keys=("ek-2", "ek-3") if target == "telegram" else (),
+            )
+            res3 = await dispatch(db, ev3, photos, visual)
+            assert res3 is not None and res3.stream is not None
+            assert list(res3.stream.card_ids) == [target_id]
+            card_hit = res3.messages[1]
+            assert card_hit.listing_id == target_id
+            assert card_hit.photo_ref == (target_id, 1, 2)
+            assert card_hit.image == prepare(raw_imgs["red"]).full
+
+            # повтор события (основного ключа И дополнительного ключа медиагруппы) не даёт второй выдачи
+            assert await dispatch(db, ev3, photos, visual) is None
+            if target == "telegram":
+                replay_extra = Event(
+                    target,
+                    seeker_actor,
+                    "c-s",
+                    "ek-2",
+                    files=("orange",),
+                    album=alb3,
+                )
+                assert await dispatch(db, replay_extra, photos, visual) is None
+                # запоздавший кадр (даже после смены фильтра!) не запускает вторую выдачу и не создаёт черновик
+                await _send(
+                    db,
+                    target,
+                    seeker_actor,
+                    "c-s",
+                    photos,
+                    visual,
+                    action=next(
+                        b.action for b in res3.buttons if b.action.endswith(":campus:dukat")
+                    ),
+                )
+                late_frame = Event(
+                    target,
+                    seeker_actor,
+                    "c-s",
+                    uuid4().hex,
+                    files=("red",),
+                    album=alb3,
+                )
+                assert await dispatch(db, late_frame, photos, visual) is None
+                assert await conn.scalar(text("SELECT count(*) FROM drafts")) == drafts_before
+
+            # 2) одиночное фото и два фото; повторы одного снимка не повышают оценку (orange vs red < 0.92)
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            one_ok = await _send(db, target, seeker_actor, "c-s", photos, visual, files=("red",))
+            assert one_ok is not None and one_ok.stream is not None
+            assert list(one_ok.stream.card_ids) == [target_id]
+
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            two_ok = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, files=("green", "red")
+            )
+            assert two_ok is not None and two_ok.stream is not None
+            assert list(two_ok.stream.card_ids) == [target_id]
+
+            # 3 повтора одного слабого снимка (orange) НЕ повышают оценку выше порога 0.92
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            calls_before_dup = len(embedder.calls)
+            dup_weak = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                files=("orange", "orange", "orange"),
+            )
+            assert dup_weak is not None and "похожих находок не нашлось" in dup_weak.text
+            assert (
+                len(embedder.calls) == calls_before_dup + 1
+            )  # одинаковые байты не считались трижды
+
+            # 3) четыре вложения -> отказ БЕЗ скачивания и вызовов модели, просит выбрать до трёх
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            f_before, e_before = len(fetch_calls), len(embedder.calls)
+            too_many = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                files=("green", "orange", "red", "blue"),
+            )
+            assert too_many is not None and too_many.step == "lphoto"
+            assert "от 1 до 3" in too_many.text
+            assert len(fetch_calls) == f_before and len(embedder.calls) == e_before
+
+            # 4) частичный сбой: 2 читаемых + 1 битое фото -> сообщает «использовал 2 из 3 фото» и ищет по ним
+            partial = await _send(
+                db,
+                target,
+                seeker_actor,
+                "c-s",
+                photos,
+                visual,
+                files=("corrupt", "green", "red"),
+            )
+            assert partial is not None and partial.stream is not None
+            assert list(partial.stream.card_ids) == [target_id]
+            assert "использовал 2 из 3 фото" in partial.messages[0].text
+
+            # в time смешанный пост (2 jpeg + 1 pdf) парсится с unsupported_count=1 и тоже работает частично!
+            if target == "time":
+                await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+                mixed_post = {
+                    "id": uuid4().hex,
+                    "user_id": seeker_actor,
+                    "channel_id": "c-s",
+                    "message": "",
+                    "file_ids": ["green", "red", "doc_pdf"],
+                    "metadata": {
+                        "files": [
+                            {"id": "green", "mime_type": "image/jpeg", "name": "a.jpg"},
+                            {"id": "red", "mime_type": "image/jpeg", "name": "b.jpg"},
+                            {"id": "doc_pdf", "mime_type": "application/pdf", "name": "c.pdf"},
+                        ]
+                    },
+                }
+                mixed_ev = time_adapter.parse(
+                    json.dumps(
+                        {
+                            "event": "posted",
+                            "data": {"channel_type": "D", "post": json.dumps(mixed_post)},
+                        }
+                    ),
+                    "bot-id",
+                )
+                assert mixed_ev is not None
+                assert mixed_ev.files == ("green", "red") and mixed_ev.unsupported_count == 1
+                mixed_res = await dispatch(db, mixed_ev, photos, visual)
+                assert mixed_res is not None and mixed_res.stream is not None
+                assert list(mixed_res.stream.card_ids) == [target_id]
+                assert "использовал 2 из 3 фото" in mixed_res.messages[0].text
+
+            # 5) подпись «пропуск» на последнем кадре группы -> 0 скачиваний и 0 вызовов модели!
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            f_before, e_before = len(fetch_calls), len(embedder.calls)
+            doc_group = Event(
+                target,
+                seeker_actor,
+                "c-s",
+                uuid4().hex,
+                "пропуск цу",
+                files=("green", "orange", "red"),
+                captions=("чёрный чехол", "пропуск цу"),
+                album=f"doc-{uuid4().hex[:8]}" if target == "telegram" else None,
+            )
+            doc_res = await dispatch(db, doc_group, photos, visual)
+            assert doc_res is not None
+            assert "документы, пропуска и карты не ищем по фото" in doc_res.text
+            assert len(fetch_calls) == f_before and len(embedder.calls) == e_before
+
+            # 6) отмена во время выполнения поиска (параллельный клик «назад»/«в меню»/«другое фото»):
+            #    устаревший результат НЕ доставляется!
+            gate = asyncio.Event()
+            started = asyncio.Event()
+
+            async def slow_fetch(ref: str) -> bytes:
+                started.set()
+                await gate.wait()
+                return raw_imgs[ref]
+
+            slow_photos = Photos(store, slow_fetch)
+            await _send(db, target, seeker_actor, "c-s", photos, visual, action="l:photo")
+            in_flight = asyncio.create_task(
+                _send(db, target, seeker_actor, "c-s", slow_photos, visual, files=("red",))
+            )
+            await started.wait()
+            # пользователь жмёт «в меню» пока поиск ещё идёт
+            cancelled_screen = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action="home"
+            )
+            assert cancelled_screen is not None and cancelled_screen.step == "home"
+            gate.set()
+            stale_result = await in_flight
+            assert stale_result is None
+
+            # «другое фото» начинает чистый запрос
+            fresh_prompt = await _send(
+                db, target, seeker_actor, "c-s", photos, visual, action="l:photo"
+            )
+            assert fresh_prompt is not None and fresh_prompt.step == "lphoto"
+            clean_res = await _send(db, target, seeker_actor, "c-s", photos, visual, files=("red",))
+            assert clean_res is not None and clean_res.stream is not None
+            assert list(clean_res.stream.card_ids) == [target_id]
+
+            # приватность: ничего лишнего не создано, временные файлы удалены
+            assert set(store.objects) == s3_before
+            assert await conn.scalar(text("SELECT count(*) FROM drafts")) == drafts_before
+            assert await conn.scalar(text("SELECT count(*) FROM listings")) == listings_before
+            assert all(not p.exists() for p in embedder.calls)
+        finally:
+            await tx.rollback()
+
+
+async def test_415_telegram_media_group_collector_and_poll_loop(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.15: сбор медиагруппы telegram между соседними get_updates, 2 пользователя, отдельные фото, отмена, пропуск."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from aiogram.types import Update
+
+    from app.adapters import telegram
+    from app.run import poll
+
+    def photo_upd(
+        uid: int,
+        user_id: int,
+        file_id: str,
+        *,
+        album: str | None = None,
+        caption: str = "",
+    ) -> Update:
+        msg: dict[str, object] = {
+            "message_id": uid + 100,
+            "date": 100,
+            "chat": {"id": user_id, "type": "private"},
+            "from": {"id": user_id, "is_bot": False, "first_name": f"u{user_id}"},
+            "photo": [
+                {"file_id": file_id, "file_unique_id": f"u-{file_id}", "width": 32, "height": 32}
+            ],
+        }
+        if album is not None:
+            msg["media_group_id"] = album
+        if caption:
+            msg["caption"] = caption
+        return Update.model_validate({"update_id": uid, "message": msg})
+
+    def cb_upd(uid: int, user_id: int, data: str) -> Update:
+        return Update.model_validate(
+            {
+                "update_id": uid,
+                "callback_query": {
+                    "id": f"cb-{uid}",
+                    "from": {"id": user_id, "is_bot": False, "first_name": f"u{user_id}"},
+                    "chat_instance": "c",
+                    "message": {
+                        "message_id": 999,
+                        "date": 100,
+                        "chat": {"id": user_id, "type": "private"},
+                        "from": {"id": 88, "is_bot": True, "first_name": "bot"},
+                        "text": "screen",
+                    },
+                    "data": data,
+                },
+            }
+        )
+
+    # 1) юнит-проверка MediaGroupCollector: два одновременных альбома разных пользователей,
+    #    отдельные сообщения без album не объединяются, дубль update_id игнорируется, отмена сбрасывает буфер
+    now_t = [0.0]
+    col = telegram.MediaGroupCollector(debounce=0.5, max_wait=1.5, clock=lambda: now_t[0])
+
+    # пользователь 101: кадры 1 и 2 альбома A; пользователь 202: кадр 1 альбома B
+    e1 = telegram.parse(photo_upd(1, 101, "a1", album="grpA"), 88)
+    e2 = telegram.parse(photo_upd(2, 202, "b1", album="grpB"), 88)
+    e3 = telegram.parse(photo_upd(3, 101, "a2", album="grpA"), 88)
+    assert e1 and e2 and e3
+    assert col.push(e1, photo_upd(1, 101, "a1", album="grpA")) == []
+    assert col.push(e2, photo_upd(2, 202, "b1", album="grpB")) == []
+    # дубль update_id=1 игнорируется
+    assert col.push(e1, photo_upd(1, 101, "a1", album="grpA")) == []
+    now_t[0] = 0.2
+    assert col.push(e3, photo_upd(3, 101, "a2", album="grpA")) == []
+    # кадр 3 с подписью «пропуск» на последнем кадре у 101, и кадр 2 у 202
+    now_t[0] = 0.4
+    e4 = telegram.parse(photo_upd(4, 101, "a3", album="grpA", caption="пропуск"), 88)
+    e5 = telegram.parse(photo_upd(5, 202, "b2", album="grpB", caption="красный термос"), 88)
+    assert e4 and e5
+    assert col.push(e4, photo_upd(4, 101, "a3", album="grpA", caption="пропуск")) == []
+    assert col.push(e5, photo_upd(5, 202, "b2", album="grpB", caption="красный термос")) == []
+
+    # отдельные сообщения без media_group_id от пользователя 303 НЕ объединяются
+    s1 = telegram.parse(photo_upd(6, 303, "solo1"), 88)
+    s2 = telegram.parse(photo_upd(7, 303, "solo2"), 88)
+    assert s1 and s2
+    r1 = col.push(s1, photo_upd(6, 303, "solo1"))
+    r2 = col.push(s2, photo_upd(7, 303, "solo2"))
+    assert len(r1) == 1 and r1[0][0].files == ("solo1",)
+    assert len(r2) == 1 and r2[0][0].files == ("solo2",)
+
+    # после debounce оба альбома выходят порознь, каждый со всеми файлами и подписями
+    now_t[0] = 1.0
+    flushed = col.flush_due()
+    assert len(flushed) == 2
+    by_actor = {ev.actor: ev for ev, _ in flushed}
+    assert by_actor["101"].files == ("a1", "a2", "a3")
+    assert by_actor["101"].captions == ("пропуск",)
+    assert by_actor["101"].extra_keys == ("3", "4")
+    assert by_actor["202"].files == ("b1", "b2")
+    assert by_actor["202"].captions == ("красный термос",)
+
+    # отмена кнопкой «назад» сбрасывает буферизованный альбом и глушит поздний кадр того же альбома
+    now_t[0] = 2.0
+    c1 = telegram.parse(photo_upd(10, 404, "c1", album="grpC"), 88)
+    cancel_ev = telegram.parse(cb_upd(11, 404, "lost"), 88)
+    c2 = telegram.parse(photo_upd(12, 404, "c2", album="grpC"), 88)
+    assert c1 and cancel_ev and c2
+    assert col.push(c1, photo_upd(10, 404, "c1", album="grpC")) == []
+    out_cancel = col.push(cancel_ev, cb_upd(11, 404, "lost"))
+    assert len(out_cancel) == 1 and out_cancel[0][0].action == "lost"
+    assert col.push(c2, photo_upd(12, 404, "c2", album="grpC")) == []
+    now_t[0] = 5.0
+    assert col.flush_due() == []
+
+    # ограничение по max_wait сбрасывает альбом, даже если кадры приходят чаще debounce
+    now_t[0] = 10.0
+    m1 = telegram.parse(photo_upd(20, 505, "m1", album="grpM"), 88)
+    m2 = telegram.parse(photo_upd(21, 505, "m2", album="grpM"), 88)
+    m3 = telegram.parse(photo_upd(22, 505, "m3", album="grpM"), 88)
+    assert m1 and m2 and m3
+    assert col.push(m1, photo_upd(20, 505, "m1", album="grpM")) == []
+    now_t[0] = 10.4
+    assert col.push(m2, photo_upd(21, 505, "m2", album="grpM")) == []
+    now_t[0] = 11.6  # > max_wait (1.5s)
+    res_max = col.push(m3, photo_upd(22, 505, "m3", album="grpM"))
+    assert len(res_max) == 1 and res_max[0][0].files == ("m1", "m2", "m3")
+
+    # 2) проверка цикла poll() в app/run.py: кадры одной медиагруппы из соседних ответов get_updates
+    #    склеиваются в один вызов dispatch, а подпись «пропуск» на 3-м кадре блокирует скачивания и модель!
+    raw_imgs = {"green": picture("green"), "blue": picture("blue"), "red": picture("red")}
+    fetch_log: list[str] = []
+    store = MemoryStore()
+
+    async def fake_download(_bot: object, fid: str) -> bytes:
+        fetch_log.append(fid)
+        return raw_imgs[fid]
+
+    embedder = FakeEmbedder("fake-poll-415")
+    visual = VisualSearch(embedder, threshold=0.92)
+    photos = Photos(store, lambda fid: fake_download(None, fid))
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            uid_a = 7004151
+            uid_b = 7004152
+            target_id = await _publish_found_with_photos(
+                db, "time", uuid4().hex, "c-pub", photos, "термос 415, B528", ("blue", "red")
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 2
+
+            # переводим обоих пользователей на экран «по фото»
+            await _send(db, "telegram", str(uid_a), str(uid_a), photos, visual, action="l:photo")
+            await _send(db, "telegram", str(uid_b), str(uid_b), photos, visual, action="l:photo")
+
+            # соседние ответы get_updates:
+            # poll 1: uid_a (кадр 1 + 2), uid_b (кадр 1)
+            # poll 2: uid_a (кадр 3 = red), uid_b (кадр 2 + кадр 3 с подписью «пропуск»)
+            # poll 3..N: пусто (ждём debounce и останавливаем цикл)
+            batches: list[list[Update]] = [
+                [
+                    photo_upd(101, uid_a, "green", album="pollA"),
+                    photo_upd(102, uid_b, "green", album="pollB"),
+                    photo_upd(103, uid_a, "blue", album="pollA"),
+                ],
+                [
+                    photo_upd(104, uid_a, "red", album="pollA"),
+                    photo_upd(105, uid_b, "blue", album="pollB"),
+                    photo_upd(106, uid_b, "red", album="pollB", caption="пропуск"),
+                ],
+                [],
+                [],
+                [],
+            ]
+            poll_idx = 0
+            sent_by_chat: dict[int, list[str]] = {uid_a: [], uid_b: []}
+
+            async def fake_get_updates(**kwargs: object) -> list[Update]:
+                nonlocal poll_idx
+                if poll_idx >= len(batches):
+                    raise asyncio.CancelledError
+                out = batches[poll_idx]
+                poll_idx += 1
+                return out
+
+            bot_mock = MagicMock()
+            bot_mock.id = 88
+            bot_mock.__aenter__ = AsyncMock(return_value=bot_mock)
+            bot_mock.__aexit__ = AsyncMock(return_value=None)
+            bot_mock.get_updates = AsyncMock(side_effect=fake_get_updates)
+            bot_mock.send_message = AsyncMock(
+                side_effect=lambda cid, txt, **kw: sent_by_chat[int(cid)].append(str(txt))
+            )
+            bot_mock.send_photo = AsyncMock(
+                side_effect=lambda cid, _ph, caption="", **kw: sent_by_chat[int(cid)].append(
+                    str(caption)
+                )
+            )
+            bot_mock.answer_callback_query = AsyncMock()
+
+            from pydantic import SecretStr
+
+            monkeypatch.setattr("app.run.Bot", lambda _tok: bot_mock)
+            monkeypatch.setattr(Photos, "configured", classmethod(lambda cls, s, f: photos))
+            monkeypatch.setattr(VisualSearch, "configured", classmethod(lambda cls, s: visual))
+            monkeypatch.setattr("app.run.start_cleanup", lambda *a, **kw: None)
+
+            fetch_log.clear()
+            emb_before = len(embedder.calls)
+            with pytest.raises(asyncio.CancelledError):
+                await poll(
+                    Settings(telegram_bot_token=SecretStr("123:test")),
+                    db,
+                    group_debounce=0.05,
+                    group_max_wait=0.3,
+                )
+
+            # uid_a получил ровно одну выдачу с target_id (2-й кадр)
+            assert any(f"№{target_id}" in m for m in sent_by_chat[uid_a])
+            assert sum("похожие находки" in m for m in sent_by_chat[uid_a]) == 1
+            # uid_b получил отказ по документу на 3-м кадре — его файлы НЕ скачивались!
+            assert any("документы, пропуска и карты" in m for m in sent_by_chat[uid_b])
+            # скачивались только 3 кадра uid_a (не 6!) и модель вызывалась только для uid_a (3 раза)!
+            assert len(fetch_log) == 3
+            assert len(embedder.calls) - emb_before == 3
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_416_caption_reranking_case_yo_missing_brand_typo_threshold_and_privacy(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """4.16: переранжирование близких кандидатов по подписи, без подписи, регистр, е/ё, без марки, опечатка, порог, приватность."""
+    raw_imgs = {
+        "dark_red": picture("#c81e1e"),  # визуально чуть ближе к query_red
+        "red_orange": picture("#d8381e"),  # визуально чуть дальше, но оба >= 0.90
+        "blue": picture("blue"),  # ниже порога (< 0.90)
+    }
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    embedder = FakeEmbedder("fake-416")
+    visual = VisualSearch(embedder, threshold=0.90, max_results=50)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+            seeker = uuid4().hex
+
+            # 1) два визуально близких термоса: distractor_id чуть ближе визуально (dark_red),
+            #    target_id чуть дальше (red_orange), но оба выше порога 0.90!
+            distractor_id = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "синий термос, B528", ("dark_red",)
+            )
+            target_id = await _publish_found_with_photos(
+                db,
+                source,
+                author,
+                "c-a",
+                photos,
+                "чёрный термос stanley с белой наклейкой, N301",
+                ("red_orange",),
+            )
+            # 2) визуально далёкая вещь (blue < 0.90) с 100% точным совпадением текста — не должна попасть в выдачу!
+            below_threshold_id = await _publish_found_with_photos(
+                db,
+                source,
+                author,
+                "c-a",
+                photos,
+                "чёрный термос stanley с белой наклейкой, B511",
+                ("blue",),
+            )
+            # 3) закрытые поля (private_note / storage_info.question) не должны влиять на сортировку!
+            await conn.execute(
+                text("""
+                    UPDATE listings
+                    SET private_note = 'чёрный термос stanley с белой наклейкой',
+                        storage_info = jsonb_set(storage_info, '{question}', '"чёрный термос stanley с белой наклейкой"'::jsonb, true)
+                    WHERE id = :id
+                """),
+                {"id": distractor_id},
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 3
+
+            # без подписи: сохраняется чистый визуальный порядок (distractor_id > target_id), below_threshold_id отсутствует
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            no_cap = await _send(db, target, seeker, "c-s", photos, visual, files=("dark_red",))
+            assert no_cap is not None and no_cap.stream is not None
+            assert list(no_cap.stream.card_ids) == [distractor_id, target_id]
+            assert below_threshold_id not in no_cap.stream.card_ids
+
+            # с подписью «чёрный термос stanley с белой наклейкой» target_id поднимается на 1-е место!
+            # (при этом private_note/question у distractor_id НЕ учитываются, а below_threshold_id не появляется!)
+            for caption_variant in (
+                "чёрный термос stanley с белой наклейкой",
+                "ЧЁРНЫЙ ТЕРМОС STANLEY С БЕЛОЙ НАКЛЕЙКОЙ",
+                "черный термос stanley с белой наклейкой",
+                "черный термос стэнли с белой наклейкой",
+                "чёрный термос unknownbrand с белой наклейкой",
+            ):
+                await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+                with_cap = await _send(
+                    db, target, seeker, "c-s", photos, visual, caption_variant, files=("dark_red",)
+                )
+                assert with_cap is not None and with_cap.stream is not None
+                assert list(with_cap.stream.card_ids) == [target_id, distractor_id], caption_variant
+                assert below_threshold_id not in with_cap.stream.card_ids
+
+            # приватность: подпись запроса не сохранена в catalog_views.filters и pending_reply
+            stored_filters = await conn.scalar(
+                text("""
+                    SELECT v.filters::text FROM catalog_views v
+                    JOIN user_accounts a ON a.id = v.account_id
+                    WHERE a.platform = :p AND a.external_id = :e
+                """),
+                {"p": target, "e": seeker},
+            )
+            stored_pending = await conn.scalar(
+                text(
+                    "SELECT pending_reply::text FROM user_accounts WHERE platform = :p AND external_id = :e"
+                ),
+                {"p": target, "e": seeker},
+            )
+            assert "наклейк" not in str(stored_filters or "")
+            assert "stanley" not in str(stored_filters or "")
+            assert "наклейк" not in str(stored_pending or "")
+
+            # отсутствие марки у автора: даже если автор не указал stanley, остальные признаки поднимают target_id!
+            await conn.execute(
+                text(
+                    "UPDATE listings SET title = 'чёрный термос с белой наклейкой' WHERE id = :id"
+                ),
+                {"id": target_id},
+            )
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            no_brand = await _send(
+                db,
+                target,
+                seeker,
+                "c-s",
+                photos,
+                visual,
+                "чёрный термос stanley с белой наклейкой",
+                files=("dark_red",),
+            )
+            assert no_brand is not None and no_brand.stream is not None
+            assert list(no_brand.stream.card_ids) == [target_id, distractor_id]
+
+            # опечатка в описании автора («черный термас с белой наклейка»): всё равно поднимает target_id!
+            await conn.execute(
+                text("UPDATE listings SET title = 'черный термас с белой наклйкой' WHERE id = :id"),
+                {"id": target_id},
+            )
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            typo_res = await _send(
+                db,
+                target,
+                seeker,
+                "c-s",
+                photos,
+                visual,
+                "чёрный термос stanley с белой наклейкой",
+                files=("dark_red",),
+            )
+            assert typo_res is not None and typo_res.stream is not None
+            assert list(typo_res.stream.card_ids) == [target_id, distractor_id]
+
+            # если у всех кандидатов визуальное сходство ниже порога, подпись сама по себе не даёт выдачу
+            await conn.execute(
+                text("UPDATE listings SET status='archived' WHERE id IN (:a, :b)"),
+                {"a": distractor_id, "b": target_id},
+            )
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            still_empty = await _send(
+                db,
+                target,
+                seeker,
+                "c-s",
+                photos,
+                visual,
+                "чёрный термос stanley с белой наклейкой",
+                files=("dark_red",),
+            )
+            assert still_empty is not None and "похожих находок не нашлось" in still_empty.text
+        finally:
+            await tx.rollback()
+
+
+class FakeObjectDetector:
+    """управляемый детектор областей для тестов 4.17 (несколько предметов, край кадра, отказ)."""
+
+    def __init__(
+        self,
+        version: str = "fake-det-v1",
+        *,
+        boxes: list[tuple[int, int, int, int]] | None = None,
+        fail: bool = False,
+    ) -> None:
+        self._version = version
+        self._boxes = boxes or []
+        self.fail = fail
+        self.calls = 0
+
+    @property
+    def detector_version(self) -> str:
+        return self._version
+
+    def detect_image(self, img: object, *, max_boxes: int = 4) -> list[object]:
+        from app.services.visual_search import DetectedRegion
+
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("detector crashed")
+        return [DetectedRegion(b, 0.9, "item") for b in self._boxes[:max_boxes]]
+
+
+def _scene_with_edge_item(
+    bg_color: str,
+    big_color: str,
+    small_color: str,
+    *,
+    small_box: tuple[int, int, int, int] = (235, 175, 315, 235),
+) -> bytes:
+    """строит 320x240 сцену: большой предмет в центре + маленький предмет у края на общем фоне."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    im = Image.new("RGB", (320, 240), bg_color)
+    d = ImageDraw.Draw(im)
+    d.rectangle((20, 15, 220, 195), fill=big_color)
+    d.rectangle(small_box, fill=small_color)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_417_object_regions_edge_item_caption_fallback_catalog_versioning_and_privacy(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """4.17: маленький предмет у края рядом с крупным, подпись, откат при сбое детектора, версии и приватность."""
+    from app.domain.photos import prepare
+
+    small_edge_box = (235, 175, 315, 235)
+    big_laptop_box = (20, 15, 220, 195)
+    raw_imgs = {
+        "red_item": picture("red"),
+        "blue_laptop": picture("blue"),
+        "desk_scene": _scene_with_edge_item(
+            "#206020", "#1030d0", "#e61919", small_box=small_edge_box
+        ),
+        "same_bg_red": _scene_with_edge_item(
+            "#206020", "#206020", "#e61919", small_box=(110, 80, 210, 160)
+        ),
+        "same_bg_blue": _scene_with_edge_item(
+            "#206020", "#206020", "#1030d0", small_box=(110, 80, 210, 160)
+        ),
+    }
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    embedder = FakeEmbedder("fake-417")
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+            seeker = uuid4().hex
+
+            # в каталоге — красные наушники (target) и синий ноутбук (крупный отвлекатель)
+            red_id = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "красные наушники sony, B528", ("red_item",)
+            )
+            laptop_id = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "синий ноутбук, N301", ("blue_laptop",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 2
+
+            s3_before = set(store.objects)
+            reg_rows_before = await conn.scalar(
+                text("SELECT count(*) FROM photo_region_embeddings")
+            )
+
+            # 1) БЕЗ выделения областей полный кадр desk_scene (преобладает синий+зелёный) НЕ находит красные наушники!
+            vis_plain = VisualSearch(embedder, threshold=0.92, detector=None)
+            await _send(db, target, seeker, "c-s", photos, vis_plain, action="l:photo")
+            plain_res = await _send(
+                db, target, seeker, "c-s", photos, vis_plain, files=("desk_scene",)
+            )
+            assert plain_res is not None
+            plain_ids = list(plain_res.stream.card_ids) if plain_res.stream else []
+            assert red_id not in plain_ids
+
+            # 2) С выделением областей (крупный ноутбук + маленький крайний предмет) находит ОБА,
+            #    а подпись «красные наушники sony» поднимает наушники на 1-е место и показывает исходное фото!
+            det_multi = FakeObjectDetector("det-v1", boxes=[big_laptop_box, small_edge_box])
+            vis_det = VisualSearch(embedder, threshold=0.92, detector=det_multi)  # type: ignore[arg-type]
+            await _send(db, target, seeker, "c-s", photos, vis_det, action="l:photo")
+            det_res = await _send(
+                db,
+                target,
+                seeker,
+                "c-s",
+                photos,
+                vis_det,
+                "красные наушники sony",
+                files=("desk_scene",),
+            )
+            assert det_res is not None and det_res.stream is not None
+            assert det_res.stream.card_ids[0] == red_id
+            assert laptop_id in det_res.stream.card_ids
+            # показывается исходное разрешённое фото находки (не вырезанная область!)
+            assert det_res.messages[1].image == prepare(raw_imgs["red_item"]).full
+
+            # 3) при сбое или пустом ответе детектора — мягкий откат на полный кадр (без ошибки!)
+            det_broken = FakeObjectDetector("det-v1", fail=True)
+            vis_broken = VisualSearch(embedder, threshold=0.92, detector=det_broken)  # type: ignore[arg-type]
+            await _send(db, target, seeker, "c-s", photos, vis_broken, action="l:photo")
+            fallback_res = await _send(
+                db, target, seeker, "c-s", photos, vis_broken, files=("red_item",)
+            )
+            assert fallback_res is not None and fallback_res.stream is not None
+            assert list(fallback_res.stream.card_ids) == [red_id]
+
+            # 4) фоновая индексация областей каталога + проверка несовместимых версий детектора
+            #    и подавление общего зелёного фона для разных предметов (same_bg_red vs same_bg_blue)
+            await conn.execute(
+                text("UPDATE listings SET status='archived' WHERE id IN (:a, :b)"),
+                {"a": red_id, "b": laptop_id},
+            )
+            bg_red_id = await _publish_found_with_photos(
+                db,
+                source,
+                author,
+                "c-a",
+                photos,
+                "красный предмет на столе, B528",
+                ("same_bg_red",),
+            )
+            det_single = FakeObjectDetector("det-v1", boxes=[(110, 80, 210, 160)])
+            indexed_n = await index_missing_embeddings(
+                db,
+                store,
+                embedder,
+                limit=10,
+                detector=det_single,  # type: ignore[arg-type]
+            )
+            assert indexed_n >= 2  # 1 full + 1 region update
+            assert (
+                await conn.scalar(
+                    text(
+                        "SELECT count(*) FROM photo_region_embeddings WHERE detector_version='det-v1'"
+                    )
+                )
+                == 1
+            )
+            # разные предметы на ОДИНАКОВОМ зелёном фоне: с кропами НЕ дают ложного совпадения!
+            vis_bg = VisualSearch(embedder, threshold=0.88, detector=det_single)  # type: ignore[arg-type]
+            await _send(db, target, seeker, "c-s", photos, vis_bg, action="l:photo")
+            diff_item_same_bg = await _send(
+                db, target, seeker, "c-s", photos, vis_bg, files=("same_bg_blue",)
+            )
+            assert (
+                diff_item_same_bg is not None
+                and "похожих находок не нашлось" in diff_item_same_bg.text
+            )
+            # тот же красный предмет (даже без зелёного фона — чистый red_item!) находится по кропу каталога!
+            await _send(db, target, seeker, "c-s", photos, vis_bg, action="l:photo")
+            same_item_diff_bg = await _send(
+                db, target, seeker, "c-s", photos, vis_bg, files=("red_item",)
+            )
+            assert same_item_diff_bg is not None and same_item_diff_bg.stream is not None
+            assert list(same_item_diff_bg.stream.card_ids) == [bg_red_id]
+
+            # смена версии детектора (det-v2): старые векторы det-v1 НЕ подмешиваются!
+            det_v2 = FakeObjectDetector("det-v2", boxes=[])
+            vis_v2 = VisualSearch(embedder, threshold=0.92, detector=det_v2)  # type: ignore[arg-type]
+            await _send(db, target, seeker, "c-s", photos, vis_v2, action="l:photo")
+            no_mix = await _send(db, target, seeker, "c-s", photos, vis_v2, files=("red_item",))
+            assert no_mix is not None and "похожих находок не нашлось" in no_mix.text
+
+            # приватность: кропы запроса не попали в s3 или временные файлы, в таблице только каталожные
+            assert all(not p.exists() for p in embedder.calls)
+            assert (
+                await conn.scalar(text("SELECT count(*) FROM photo_region_embeddings"))
+                == (reg_rows_before or 0) + 1
+            )
+            assert (
+                len(store.objects) == len(s3_before) + 1
+            )  # только 1 новая каталожная находка bg_red_id
+        finally:
+            await tx.rollback()
+
+
+def _load_real_cluttered_desk_sample() -> tuple[Path, Path, bytes, bytes] | None:
+    import io
+    import json
+
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+    siglip_path = Path(".local/models/siglip2-base/vision_model.onnx")
+    det_path = Path(".local/models/dfine-s-obj365/model.onnx")
+    cal_manifest = Path(".local/eval_413_cal_v2/manifest.json")
+    if not (siglip_path.is_file() and det_path.is_file() and cal_manifest.is_file()):
+        return None
+    manifest = json.loads(cal_manifest.read_text(encoding="utf-8"))
+    pair = manifest["pairs"][0]  # sop_0_0 (высокое сходство на кропе, низкое на полном столе)
+    cat_bytes = Path(pair["catalog"]).read_bytes()
+
+    canvas = Image.new("RGB", (640, 480), (172, 138, 100))
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle(
+        (170, 35, 530, 265), radius=12, fill=(38, 42, 48), outline=(140, 145, 155), width=4
+    )
+    d.rectangle((188, 52, 512, 215), fill=(26, 36, 52))
+    d.polygon([(170, 265), (530, 265), (560, 315), (140, 315)], fill=(175, 180, 188))
+    d.rounded_rectangle(
+        (28, 285, 200, 455), radius=6, fill=(238, 240, 244), outline=(120, 130, 145), width=2
+    )
+    with Image.open(pair["query"]) as raw_q:
+        q_im = (
+            ImageOps.exif_transpose(raw_q)
+            .convert("RGB")
+            .resize((155, 140), Image.Resampling.BICUBIC)
+        )
+        arr = np.asarray(q_im, dtype=np.float32)
+        bg = np.median(arr[:4, :4].reshape(-1, 3), axis=0)
+        mask = Image.fromarray(
+            ((np.linalg.norm(arr - bg, axis=-1) > 26.0).astype(np.uint8) * 255), "L"
+        ).filter(ImageFilter.MaxFilter(3))
+        canvas.paste(q_im, (470, 325), mask)
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return siglip_path, det_path, cat_bytes, buf.getvalue()
+
+
+async def test_417_real_onnx_detector_and_siglip_cluttered_desk(engine: AsyncEngine) -> None:
+    """реальный локальный D-FINE-S-Obj365 + SigLIP2-base находит мелкий предмет у края рядом с ноутбуком."""
+    loaded = _load_real_cluttered_desk_sample()
+    if loaded is None:
+        pytest.skip("локальные веса siglip2-base / dfine-s-obj365 или cal_v2 отсутствуют")
+
+    from app.services.visual_search import OnnxDfineObjectDetector, OnnxVisionEmbedder
+
+    siglip_path, det_path, cat_bytes, desk_bytes = loaded
+
+    file_map = {"cat": cat_bytes, "desk": desk_bytes}
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: file_map[ref]))
+    embedder = OnnxVisionEmbedder(siglip_path, "siglip2-base-v1")
+    detector = OnnxDfineObjectDetector(det_path, "dfine-s-obj365-v1", conf_threshold=0.30)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author, seeker = uuid4().hex, uuid4().hex
+            lid = await _publish_found_with_photos(
+                db, "telegram", author, "c-a", photos, "вещь на столе, B528", ("cat",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 1
+
+            # без детектора полный кадр стола не находит вещь
+            vis_plain = VisualSearch(embedder, threshold=0.79, detector=None)
+            await _send(db, "time", seeker, "c-s", photos, vis_plain, action="l:photo")
+            plain = await _send(db, "time", seeker, "c-s", photos, vis_plain, files=("desk",))
+            assert plain is not None and "похожих находок не нашлось" in plain.text
+
+            # с локальным D-FINE-S-Obj365 находит вещь на 1-м месте!
+            vis_det = VisualSearch(embedder, threshold=0.79, detector=detector)
+            await _send(db, "time", seeker, "c-s", photos, vis_det, action="l:photo")
+            found = await _send(db, "time", seeker, "c-s", photos, vis_det, files=("desk",))
+            assert found is not None and found.stream is not None
+            assert list(found.stream.card_ids) == [lid]
+        finally:
+            await tx.rollback()

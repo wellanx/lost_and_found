@@ -1,4 +1,4 @@
-"""локальная проверка только тех снимков, которые автор разрешил показать."""
+"""локальная проверка снимков в очереди review (если включена вручную)."""
 
 import asyncio
 import logging
@@ -9,10 +9,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.core.settings import Settings
-from app.domain.categories import CATEGORIES, next_stage, private_fields
 from app.infrastructure.photos import S3
-from app.services.catalog import Catalog
-from app.services.photos import Store, collect
+from app.services.photos import Store
 
 
 async def decide(engine: AsyncEngine, key: str, approved: bool) -> bool:
@@ -26,33 +24,6 @@ async def decide(engine: AsyncEngine, key: str, approved: bool) -> bool:
                 {"key": key, "state": "approved" if approved else "rejected"},
             )
         )
-
-
-async def flag_document(engine: AsyncEngine, store: Store, key: str) -> bool:
-    """согласие на один кадр не разрешает публиковать остальные снимки документа."""
-    async with engine.begin() as conn:
-        row = (
-            await conn.execute(
-                text("""
-            SELECT d.id,d.author_id,d.version FROM listing_photos p JOIN drafts d ON d.id=p.draft_id
-            WHERE p.object_key=:key AND p.state='review' AND p.listing_id IS NULL
-            AND NOT EXISTS(SELECT 1 FROM listings WHERE draft_id=d.id) FOR UPDATE OF d
-        """),
-                {"key": key},
-            )
-        ).one_or_none()
-        if not row:
-            return False
-        catalog = Catalog(conn, row.author_id)
-        draft = await catalog.get_draft(row.id, row.version)
-        if not draft:
-            return False
-        data = private_fields("docs", "", draft.features.get("campus", ""))
-        changed = await catalog.save_form(
-            draft, next_stage(data), data, CATEGORIES["docs"].title, ""
-        )
-    await collect(store, engine)
-    return bool(changed)
 
 
 async def awaiting_review(engine: AsyncEngine, key: str) -> bool:
@@ -78,7 +49,7 @@ async def review(engine: AsyncEngine, store: Store) -> None:
             )
         ).all()
     if not rows:
-        print("нет фото с согласием на проверку.")
+        print("нет фото на проверке.")
     for key, digest in rows:
         if not await awaiting_review(engine, key):
             continue
@@ -89,16 +60,9 @@ async def review(engine: AsyncEngine, store: Store) -> None:
             file = Path(directory) / "item.jpg"
             file.write_bytes(data)
             print("открой локальную копию", file)
-            print(
-                "для карты или документа выбери «документ». отклони ключи, лица, личные данные и сомнительные снимки."
-            )
             answer = await asyncio.to_thread(
-                input, "разрешить показ в двух ботах? да / нет / документ / выход "
+                input, "разрешить показ в двух ботах? да / нет / выход "
             )
-        if answer == "документ":
-            if not await flag_document(engine, store, key):
-                print("этот снимок уже недоступен.")
-            continue
         if answer not in ("да", "нет"):
             break
         if not await decide(engine, key, answer == "да"):

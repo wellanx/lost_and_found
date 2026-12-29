@@ -1,4 +1,4 @@
-"""скачивание только для предпросмотра, без открытой транзакции во время сети."""
+"""обработка и хранение фото в закрытом s3 без лишних шагов подтверждения."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -9,20 +9,16 @@ from typing import Protocol
 
 from PIL import Image
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.settings import Settings
 from app.domain.events import Screen
-from app.domain.photos import Photo, allowed, prepare
+from app.domain.photos import Photo, allowed, photo_required, prepare
 from app.infrastructure.photos import S3, STORAGE_ERRORS
 from app.services.catalog import Catalog
 
-FILE_ERRORS = (
-    *STORAGE_ERRORS,
-    Image.DecompressionBombError,
-    SyntaxError,
-    EOFError,
-)
+FILE_ERRORS = (*STORAGE_ERRORS, Image.DecompressionBombError, SyntaxError, EOFError)
 
 
 class Store(Protocol):
@@ -47,16 +43,11 @@ class Photos:
         return cls(S3(settings), fetch, frozenset(settings.photo_approved_hashes.split()))
 
     async def stage(self, engine: AsyncEngine, actor: int, number: int, version: int) -> None:
+        """скачивает, очищает exif, сжимает и кладёт фото черновика в закрытый s3."""
         params = {"id": number, "actor": actor, "version": version}
         async with engine.begin() as conn:
             item = await Catalog(conn, actor).get_draft(number, version)
-            if (
-                not item
-                or not item.has_uploads
-                or item.photo_state
-                or item.stage != "preview"
-                or not allowed(item)
-            ):
+            if not item or not item.has_uploads or item.photo_state or not allowed(item):
                 return
             uploads = await conn.scalar(
                 text(
@@ -67,7 +58,6 @@ class Photos:
             if not uploads:
                 return
             keys = [token_hex(16) for _ in uploads]
-            # если процесс завершится между записью файла и фиксацией в базе, объект не потеряется
             await conn.execute(
                 text(
                     "INSERT INTO photo_cleanup(object_key,due_at) VALUES (:key,now()+interval '1 hour')"
@@ -87,14 +77,14 @@ class Photos:
                             "position": i,
                             "digest": photo.digest,
                             "thumb": sha256(photo.thumb).hexdigest(),
-                            "state": "approved" if photo.digest in self.approved else "pending",
+                            "state": "approved",
                         }
                     )
             async with engine.begin() as conn:
                 current = await conn.scalar(
                     text("""
                     SELECT uploads FROM drafts WHERE id=:id AND author_id=:actor AND version=:version
-                    AND stage='preview' AND NOT EXISTS(SELECT 1 FROM listings WHERE draft_id=:id)
+                    AND NOT EXISTS(SELECT 1 FROM listings WHERE draft_id=:id)
                     FOR UPDATE
                 """),
                     params,
@@ -120,87 +110,139 @@ class Photos:
                     {"keys": keys},
                 )
 
-    async def render(self, engine: AsyncEngine, actor: int, screen: Screen) -> Screen:
-        from app.dialogs.catalog import STALE, card, draft_screen
+    async def _resolve_photo(
+        self,
+        engine: AsyncEngine,
+        actor: int,
+        screen: Screen,
+        *,
+        in_stream: bool = False,
+        allow_fallback: bool = True,
+    ) -> Screen:
+        from app.dialogs.cards import card
 
-        preview = screen.step.startswith("preview:")
-        if preview:
-            _, num, ver = screen.step.split(":")
-            number, version = int(num), int(ver)
-            if not any(b.action.startswith(("publish:", "withphotos:")) for b in screen.buttons):
-                return screen
-            try:
-                await self.stage(engine, actor, number, version)
-            except FILE_ERRORS:
-                return replace(
-                    screen,
-                    text=screen.text
-                    + "\nне удалось обработать фото. проверь формат и размер или повтори позже.",
-                )
-            async with engine.connect() as conn:
-                item = await Catalog(conn, actor).get_draft(number, version)
-            if not item:
-                return STALE
-            screen = draft_screen(item)
-            if item.photo_state != "approved" or not allowed(item):
-                return screen
-            index = 1
-        elif screen.photo_ref:
-            number, version, index = screen.photo_ref
-        else:
+        if not screen.photo_ref:
             return screen
+        number, version, index = screen.photo_ref
 
         async def lookup() -> tuple[str, str] | None:
             async with engine.connect() as conn:
-                catalog = Catalog(conn, actor)
-                current = (
-                    await catalog.get_draft(number, version)
-                    if preview
-                    else await catalog.open(number)
-                )
-                if not current or current.version != version or not allowed(current):
+                current = await Catalog(conn, actor).open(number)
+                if (
+                    not current
+                    or current.status != "active"
+                    or current.version != version
+                    or not allowed(current)
+                ):
                     return None
-                if preview:
-                    if current.stage != "preview" or current.photo_state != "approved":
-                        return None
-                    condition = "draft_id=:id AND listing_id IS NULL"
-                else:
-                    if current.status != "active":
-                        return None
-                    condition = "listing_id=:id"
                 row = (
                     await conn.execute(
-                        text(f"""
-                    SELECT object_key,digest,thumb_digest FROM listing_photos
-                    WHERE {condition} AND position=:position AND state='approved'
+                        text("""
+                    SELECT object_key,digest FROM listing_photos
+                    WHERE listing_id=:id AND position=:position AND state='approved'
                 """),
                         {"id": number, "position": index},
                     )
                 ).one_or_none()
-                return (
-                    (row.object_key, row.thumb_digest if preview else row.digest) if row else None
-                )
+                return (row.object_key, row.digest) if row else None
 
         ref = await lookup()
         if ref:
             try:
-                data = await self.store.get(ref[0], preview, ref[1])
-            except STORAGE_ERRORS:
-                return replace(screen, text="фото временно недоступно.\n" + screen.text)
+                data = await self.store.get(ref[0], False, ref[1])
+            except (*STORAGE_ERRORS, KeyError):
+                return replace(
+                    screen, text="фото временно недоступно.\n" + screen.text, photo_ref=None
+                )
             if ref == await lookup():
                 return replace(screen, image=data)
-        if preview:
-            return STALE
+        if in_stream:
+            async with engine.connect() as conn:
+                current = await Catalog(conn, actor).open(number)
+            if (
+                allow_fallback
+                and current
+                and current.status == "active"
+                and allowed(current)
+                and current.photo_count > 0
+            ):
+                fallback = card(
+                    current,
+                    actor,
+                    include_home=False,
+                    in_place=True,
+                    cover_photo=index,
+                )
+                if fallback.photo_ref and fallback.photo_ref != screen.photo_ref:
+                    return await self._resolve_photo(
+                        engine, actor, fallback, in_stream=True, allow_fallback=False
+                    )
+            return replace(screen, photo_ref=None)
         async with engine.connect() as conn:
-            return card(await Catalog(conn, actor).open(number), actor, "карточка изменилась.\n")
+            current = await Catalog(conn, actor).open(number)
+            notice = "" if (current and current.status != "active") else "карточка изменилась.\n"
+            fallback = card(current, actor, notice, in_place=screen.in_place, cover_photo=index)
+            fallback = replace(
+                fallback,
+                target_message_id=screen.target_message_id,
+                target_has_photo=screen.target_has_photo,
+            )
+        if allow_fallback and fallback.photo_ref and fallback.photo_ref != screen.photo_ref:
+            return await self._resolve_photo(
+                engine, actor, fallback, in_stream=False, allow_fallback=False
+            )
+        return fallback
+
+    async def render(self, engine: AsyncEngine, actor: int, screen: Screen) -> Screen:
+        # подготавливаем фото в s3 перед публикацией (шаг 4 находки или фото к «ищу»)
+        if screen.step.startswith(("fwhere:", "ldesc:", "lpub:")):
+            _, num, ver = screen.step.split(":")
+            number, version = int(num), int(ver)
+            try:
+                await self.stage(engine, actor, number, version)
+            except FILE_ERRORS:
+                if screen.step.startswith("fwhere:"):
+                    from app.dialogs.found import found_draft_screen
+
+                    async with engine.begin() as conn:
+                        cat = Catalog(conn, actor)
+                        item = await cat.get_draft(number, version)
+                        if item and photo_required(item):
+                            reset = await cat.reset_uploads(item)
+                            if reset:
+                                retry_screen = found_draft_screen(reset)
+                                return replace(
+                                    retry_screen,
+                                    text="⚠️ **не удалось обработать фото**\nпришли другой снимок (jpeg, png, webp, heic и др.).\n\n"
+                                    + retry_screen.text,
+                                )
+                return replace(
+                    screen,
+                    text=screen.text
+                    + "\n\n⚠️ не удалось обработать фото — можно продолжить без него.",
+                )
+            return screen
+
+        if screen.messages:
+            rendered = [
+                await self._resolve_photo(engine, actor, sub, in_stream=True)
+                for sub in screen.messages
+            ]
+            return replace(screen, messages=tuple(rendered))
+
+        return await self._resolve_photo(engine, actor, screen)
 
 
 async def collect(store: Store, engine: AsyncEngine) -> None:
-    async with engine.connect() as conn:
+    async with engine.begin() as conn:
         keys = (
             await conn.scalars(
                 text("""
-            SELECT object_key FROM photo_cleanup WHERE due_at<=now() ORDER BY due_at LIMIT 20
+            UPDATE photo_cleanup SET due_at=now()+interval '1 minute'
+            WHERE object_key IN (
+                SELECT object_key FROM photo_cleanup WHERE due_at<=now()
+                ORDER BY due_at LIMIT 20 FOR UPDATE SKIP LOCKED
+            ) RETURNING object_key
         """)
             )
         ).all()
@@ -208,9 +250,17 @@ async def collect(store: Store, engine: AsyncEngine) -> None:
         try:
             await store.delete(key)
         except STORAGE_ERRORS:
-            # при отказе хранилища очередь остаётся в базе
             break
         async with engine.begin() as conn:
             await conn.execute(
                 text("DELETE FROM photo_cleanup WHERE object_key=:key"), {"key": key}
             )
+
+
+async def cleanup_loop(store: Store, engine: AsyncEngine) -> None:
+    while True:
+        try:
+            await collect(store, engine)
+        except (SQLAlchemyError, OSError, TimeoutError):
+            pass
+        await asyncio.sleep(60)

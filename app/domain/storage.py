@@ -4,18 +4,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.domain.categories import (
-    CAMPUSES,
-    CATEGORIES,
-    LABELS,
-    PRIVATE,
-    SENSITIVE,
-    campus,
-    infer,
-    private_fields,
-    private_hint,
-    protected,
-)
+from app.domain.categories import CAMPUSES, ROOM, campus, doc_kind, is_document_like, normalize_room
 from app.domain.items import Item
 
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -27,11 +16,10 @@ POINTS = {
     "library": ("библиотекарь", "библиотекарю", "укажи зал или стойку."),
     "other": ("другое место", "сотруднику", "напиши, куда передал вещь."),
 }
-DEFAULT_QUESTION = "какая у вещи отличительная примета?"
+DEFAULT_QUESTION = "опиши примету или где именно потерял вещь."
 MAYAK = (
     "в time открой https://time.cu.ru/tsentralnyy-universitet/messages/@mayak_support "
-    "или отправь /mayak. выбери «кампус → потерял/нашел вещь». "
-    "обращение нужно отправить самостоятельно."
+    "или отправь /mayak (кампус → потерял/нашел вещь)."
 )
 
 
@@ -43,59 +31,52 @@ def points(site: str) -> list[str]:
     return [p for p in POINTS if site == "dukat" or p not in {"gym", "library"}]
 
 
+def is_document(item: Item) -> bool:
+    """определяет документы, пропуска и банковские карты независимо от выбранной категории."""
+    return is_document_like(
+        item.title, item.features.get("category", ""), item.features.get("kind", "")
+    )
+
+
 def private_data(item: Item) -> dict[str, str] | None:
-    """повторная проверка в том числе для карточек из старых версий."""
-    data = item.features
-    category = data.get("category", "")
-    if category in PRIVATE:
-        return private_fields(category, data.get("kind", ""), origin(item))
-    for value in (item.title, data.get("kind", ""), *(data[k] for k in LABELS if k in data)):
-        if hint := private_hint(value):
-            return private_fields(*hint, origin(item))
-    return None
+    """для документов и карт возвращает только безопасный тип и площадку без номера и аудитории."""
+    if not is_document(item):
+        return None
+    safe: dict[str, str] = {"category": "docs", "kind": doc_kind(item.title, item.features)}
+    site = origin(item)
+    if site and site != "skip":
+        safe["campus"] = site
+    return safe
 
 
 def sensitive(item: Item) -> bool:
     return (
-        bool(private_data(item))
-        or protected(item.features)
-        or protected(infer(item.title, item.place))
-    )
-
-
-def hidden(item: Item) -> bool:
-    return item.storage == "here" and sensitive(item)
-
-
-def public_title(item: Item) -> str:
-    if data := private_data(item):
-        return data.get("kind") or CATEGORIES[data["category"]].title
-    if not hidden(item):
-        return item.title
-    data = item.features if protected(item.features) else infer(item.title, item.place)
-    kind = data.get("kind", "")
-    category = CATEGORIES[data["category"]]
-    return kind if kind in category.kinds else category.title
-
-
-def safe_point(value: str) -> bool:
-    return bool(
-        re.fullmatch(
-            r"(?:(?:вход|стойка|пост|этаж|зал) *№? *[0-9]{1,2}|[0-9]{1,2} *этаж)",
-            value,
-            re.IGNORECASE,
+        is_document(item)
+        or item.features.get("category") == "keys"
+        or (
+            item.features.get("category") == "tech"
+            and item.features.get("kind") in {"телефон", "ноутбук", "планшет"}
         )
     )
 
 
+def hidden(item: Item) -> bool:
+    return False
+
+
+def public_title(item: Item) -> str:
+    if safe := private_data(item):
+        return safe["kind"]
+    return item.title
+
+
+def safe_point(value: str) -> bool:
+    return bool(value.strip())
+
+
 def landmark(value: str) -> bool:
-    return bool(
-        re.fullmatch(r"[а-яёА-ЯЁa-zA-Z0-9 ,№()/-]{2,80}", value)
-        and re.search(r"[а-яёa-z]", value, re.IGNORECASE)
-        and len(re.findall(r"\d", value)) <= 6
-        and not SENSITIVE.search(value)
-        and not re.search(r"подтвержд|выдано|забрали|не знаю|не помню", value, re.IGNORECASE)
-    )
+    text = value.strip()
+    return 1 <= len(text) <= 120
 
 
 def inventory(value: str) -> str:
@@ -114,65 +95,87 @@ def observation(value: str) -> str:
     return seen.isoformat(timespec="minutes") if seen <= now else ""
 
 
+DESK_POINT_HINTS = (
+    ("reception", r"ресепш\w*|стойк\w*"),
+    ("coat", r"гардероб\w*"),
+    ("security", r"охран\w*|пост\w*|кпп"),
+    ("gym", r"спортзал\w*|\bзал\w*"),
+    ("library", r"библиот\w*"),
+)
+
+
+def _infer_point(detail: str) -> str:
+    low = detail.casefold().replace("ё", "е")
+    for code, pattern in DESK_POINT_HINTS:
+        if re.search(pattern, low):
+            return code
+    return "other"
+
+
+def _infer_campus_from_text(detail: str) -> str:
+    low = detail.casefold().replace("ё", "е")
+    if re.search(r"\bдукат\w*\b", low):
+        return "dukat"
+    if re.search(r"\b(?:цт|центральн\w*\s+телеграф\w*)\b", low):
+        return "ct"
+    if re.search(r"\bкампус[ -]отел\w*\b", low):
+        return "hotel"
+    for token in ROOM.findall(detail):
+        if site := campus(normalize_room(token)):
+            return site
+    return ""
+
+
+def sanitize_storage_info(item: Item, storage: str, info: dict[str, str]) -> dict[str, str]:
+    """убирает номера, фамилии и точные аудитории из storage_info для документов и док-описаний."""
+    clean = dict(info)
+    detail = clean.get("detail", "").strip()
+    if not is_document(item) and not (detail and is_document_like(detail)):
+        return clean
+    clean.pop("detail", None)
+    site = clean.get("campus") or (detail and _infer_campus_from_text(detail)) or ""
+    if site and site != "skip":
+        clean["campus"] = site
+    if storage == "desk":
+        if detail and clean.get("point") in (None, "", "other"):
+            clean["point"] = _infer_point(detail)
+        elif clean.get("point") not in POINTS:
+            clean["point"] = "other"
+    return clean
+
+
 def valid_storage(item: Item, storage: str, info: dict[str, str]) -> bool:
     if storage == "finder":
-        return not info or (
-            set(info) == {"question"}
-            and bool(re.fullmatch(r"[а-яёА-ЯЁa-zA-Z ,?-]{5,120}", info["question"]))
-        )
-    detail = info.get("detail", "")
+        return True
     if storage == "desk":
-        site, point = info.get("campus", ""), info.get("point", "")
-        return (
-            set(info) <= {"point", "campus", "detail", "inventory"}
-            and site in CAMPUSES
-            and point in points(site)
-            and (
-                not sensitive(item)
-                or (not info.get("inventory") and (not detail or safe_point(detail)))
-            )
-            and (landmark(detail) if detail else site not in ("other", "skip") and point != "other")
-            and ("inventory" not in info or bool(inventory(info["inventory"])))
-        )
-    if storage == "here":
-        try:
-            seen = datetime.fromisoformat(info.get("seen", ""))
-        except ValueError:
-            return False
-        return (
-            set(info) <= {"detail", "seen"}
-            and seen.tzinfo is not None
-            and seen <= datetime.now(MOSCOW)
-            and (not detail or (not sensitive(item) and (detail == item.place or landmark(detail))))
-        )
-    return False
+        return bool(info.get("point") in POINTS or info.get("detail"))
+    return storage == "here"
+
+
+def storage_summary(item: Item) -> str:
+    """безопасное описание текущего места хранения без префикса «сейчас · »."""
+    info = item.storage_info
+    is_doc = bool(private_data(item)) or is_document_like(info.get("detail", ""))
+    if item.storage == "finder":
+        return "у нашедшего"
+    if item.storage == "desk":
+        point = info.get("point", "")
+        if is_doc and point in ("", "other") and info.get("detail"):
+            point = _infer_point(info["detail"])
+        where = POINTS[point][1] if point in POINTS else "сотруднику"
+        parts = [f"передано {where}"]
+        if info.get("campus") and info["campus"] not in ("skip", "other"):
+            parts.append(CAMPUSES[info["campus"]])
+        if info.get("detail") and not is_doc:
+            parts.append(info["detail"])
+        return ", ".join(parts)
+    if is_doc:
+        return "оставлено на месте"
+    detail = info.get("detail") or item.place
+    if detail:
+        return f"оставлено на месте ({detail})"
+    return "оставлено на месте"
 
 
 def storage_text(item: Item) -> str:
-    info = item.storage_info
-    if item.storage == "finder":
-        return "сейчас · у нашедшего"
-    if item.storage == "desk":
-        site = info.get("campus", "skip")
-        where = POINTS[info.get("point", "reception")][1]
-        parts = [f"сейчас · по словам автора, передано {where}"]
-        if site not in ("skip", "other"):
-            parts.append(CAMPUSES[site])
-        if info.get("detail") and (not sensitive(item) or safe_point(info["detail"])):
-            parts.append(info["detail"])
-        text = ", ".join(parts)
-        if "inventory" in info and not sensitive(item):
-            text += "\nномер в реестре цу · №" + info["inventory"]
-        return text
-    detail = "" if hidden(item) else info.get("detail")
-    text = "оставлено на месте · " + detail if detail else "видели, место не уточнено"
-    if hidden(item):
-        text = "видели, точное место скрыто"
-    if "seen" in info:
-        seen = datetime.fromisoformat(info["seen"]).astimezone(MOSCOW)
-        text += seen.strftime(
-            " · %d.%m.%Y около %H ч мск" if hidden(item) else " · %d.%m.%Y %H:%M мск"
-        )
-    else:
-        text += " · время неизвестно"
-    return text + "\nвещь могли переложить."
+    return "сейчас · " + storage_summary(item)

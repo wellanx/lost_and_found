@@ -1,0 +1,10 @@
+{$BOT_DOMAIN:bot.example.org} {
+    # передаём в приложение только нужные маршруты, тело запросов в логи не пишем
+    @allowed path /time/actions /health /status
+    handle @allowed {
+        reverse_proxy api:8000
+    }
+    handle {
+        respond 404
+    }
+}

@@ -21,6 +21,7 @@ class Context(BaseModel):
 class Click(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
     channel_id: str = Field(min_length=1, max_length=128)
+    post_id: str = Field(default="", max_length=128)
     context: Context
 
 
@@ -77,5 +78,11 @@ class Buttons:
         if not hmac.compare_digest(expected, ctx.signature):
             return None
         return Event(
-            "time", click.user_id, click.channel_id, "button:" + ctx.nonce, action=ctx.action
+            "time",
+            click.user_id,
+            click.channel_id,
+            "button:" + ctx.nonce,
+            action=ctx.action,
+            interactive=True,
+            message_id=click.post_id.strip(),
         )
