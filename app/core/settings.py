@@ -40,11 +40,13 @@ class Settings(BaseSettings):
     visual_model_path: str = ""
     visual_model_version: str = "siglip2-base-v1"
     visual_search_threshold: float = 0.79
+    visual_search_region_threshold: float = 0.81
+    visual_search_multi_threshold: float = 0.82
     visual_search_max_results: int = 50
     visual_detector_path: str = ""
-    visual_detector_version: str = "dfine-s-obj365-v1"
-    visual_detector_threshold: float = 0.30
-    visual_max_query_regions: int = 4
+    visual_detector_version: str = "dfine-s-obj365-v2"
+    visual_detector_threshold: float = 0.22
+    visual_max_query_regions: int = 6
     visual_max_catalog_regions: int = 2
 
     def database(self, *, testing: bool = False) -> str:

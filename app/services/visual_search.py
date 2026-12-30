@@ -191,15 +191,104 @@ def _sigmoid(arr: np.ndarray) -> np.ndarray:
     return np.asarray(1.0 / (1.0 + np.exp(-np.clip(arr, -30.0, 30.0))), dtype=np.float32)
 
 
+def _square_pad_crop(img: Image.Image, *, ratio_threshold: float = 1.35) -> Image.Image:
+    """дополняет сильно вытянутую вырезку до квадрата медианным цветом края, чтобы не искажать пропорции."""
+    w, h = img.size
+    if w <= 0 or h <= 0 or max(w, h) / max(min(w, h), 1) <= ratio_threshold:
+        return img
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
+    med = np.median(border, axis=0).tolist()
+    fill = (round(float(med[0])), round(float(med[1])), round(float(med[2])))
+    side = max(w, h)
+    out = Image.new("RGB", (side, side), fill)
+    out.paste(img.convert("RGB"), ((side - w) // 2, (side - h) // 2))
+    return out
+
+
+# сырой кандидат детектора: (x1, y1, x2, y2, score, label, class_id) в нормированных координатах [0, 1]
+type _RawRegion = tuple[float, float, float, float, float, str, int]
+
+
+def _select_detected_regions(
+    raw: Sequence[_RawRegion],
+    width: int,
+    height: int,
+    *,
+    max_boxes: int = 6,
+    nms_iou: float = 0.55,
+    skip_large_area: float = 0.45,
+    pad_ratio: float = 0.03,
+    min_px: int = 28,
+) -> list[DetectedRegion]:
+    """отбирает рамки предметов: умный IoS (не убивает мелкий предмет на крупном), защита одиночного кадра и плотный отступ."""
+    if max_boxes <= 0 or not raw:
+        return []
+    kept: list[_RawRegion] = []
+    for cand in raw:
+        c_box = cand[:4]
+        c_area = (c_box[2] - c_box[0]) * (c_box[3] - c_box[1])
+        suppressed = False
+        for k in kept:
+            k_box = k[:4]
+            if _box_iou(c_box, k_box) >= nms_iou:
+                suppressed = True
+                break
+            ios = _box_ios(c_box, k_box)
+            k_area = (k_box[2] - k_box[0]) * (k_box[3] - k_box[1])
+            # внутри крупного одиночного предмета (>= 40% кадра) подавляем вложенные детали
+            if max(c_area, k_area) >= 0.40 and ios >= 0.75:
+                suppressed = True
+                break
+            ratio = min(c_area, k_area) / max(c_area, k_area, 1e-9)
+            # для меньших объектов подавляем только вложенные дубли того же класса или близкого размера,
+            # чтобы мелкий предмет поверх тетради или рядом с ноутбуком сохранялся
+            if ios >= 0.85 and (cand[6] == k[6] or ratio >= 0.45):
+                suppressed = True
+                break
+        if suppressed:
+            continue
+        kept.append(cand)
+        if len(kept) >= max_boxes + 2:
+            break
+
+    if not kept:
+        return []
+
+    # если один крупный предмет покрывает >= skip_large_area и все прочие рамки внутри него — не дублируем полный кадр
+    largest = max(kept, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+    largest_area = (largest[2] - largest[0]) * (largest[3] - largest[1])
+    if largest_area >= skip_large_area and all(
+        r is largest or _box_ios(r[:4], largest[:4]) >= 0.75 for r in kept
+    ):
+        return []
+
+    regions: list[DetectedRegion] = []
+    for x1, y1, x2, y2, sc, label, _ in kept:
+        bw, bh = x2 - x1, y2 - y1
+        px, py = bw * pad_ratio, bh * pad_ratio
+        nx1, ny1 = max(0.0, x1 - px), max(0.0, y1 - py)
+        nx2, ny2 = min(1.0, x2 + px), min(1.0, y2 + py)
+        if (nx2 - nx1) * (ny2 - ny1) > 0.80:
+            continue
+        ix1, iy1 = round(nx1 * width), round(ny1 * height)
+        ix2, iy2 = round(nx2 * width), round(ny2 * height)
+        if ix2 - ix1 >= min_px and iy2 - iy1 >= min_px:
+            regions.append(DetectedRegion((ix1, iy1, ix2, iy2), sc, label))
+        if len(regions) >= max_boxes:
+            break
+    return regions
+
+
 class OnnxDfineObjectDetector:
     """локальный ONNX-детектор предметов (D-FINE-S-Obj365) без внешних вызовов (задача 4.17)."""
 
     def __init__(
         self,
         model_path: Path,
-        detector_version: str = "dfine-s-obj365-v1",
+        detector_version: str = "dfine-s-obj365-v2",
         *,
-        conf_threshold: float = 0.30,
+        conf_threshold: float = 0.22,
         input_size: int = DETECTOR_INPUT_SIZE,
         skip_single_large_area: float = 0.45,
         nms_iou: float = 0.55,
@@ -262,8 +351,9 @@ class OnnxDfineObjectDetector:
         self,
         img: Image.Image,
         *,
-        max_boxes: int = 4,
+        max_boxes: int = 6,
         min_confidence: float | None = None,
+        skip_large_area: float | None = None,
     ) -> list[DetectedRegion]:
         if max_boxes <= 0:
             return []
@@ -273,6 +363,7 @@ class OnnxDfineObjectDetector:
             return []
         session, input_name = self._ensure_session()
         conf_floor = self._conf_threshold if min_confidence is None else min_confidence
+        skip_limit = self._skip_single_large_area if skip_large_area is None else skip_large_area
         resized = rgb.resize((self._input_size, self._input_size), Image.Resampling.BILINEAR)
         arr = np.asarray(resized, dtype=np.float32) / 255.0
         tensor = np.ascontiguousarray(np.transpose(arr, (2, 0, 1))[None, :, :, :], dtype=np.float32)
@@ -284,7 +375,7 @@ class OnnxDfineObjectDetector:
         class_ids = probs.argmax(axis=1)
         order = np.argsort(-scores)
 
-        raw: list[tuple[float, float, float, float, float, str]] = []
+        raw: list[_RawRegion] = []
         for idx in order.tolist():
             sc = float(scores[idx])
             if sc < conf_floor:
@@ -293,51 +384,24 @@ class OnnxDfineObjectDetector:
             if cid in self._bg_ids:
                 continue
             cx, cy, bw, bh = boxes[idx].tolist()
-            if bw <= 0.05 or bh <= 0.05:
+            if bw <= 0.025 or bh <= 0.025:
                 continue
             x1 = max(0.0, cx - 0.5 * bw)
             y1 = max(0.0, cy - 0.5 * bh)
             x2 = min(1.0, cx + 0.5 * bw)
             y2 = min(1.0, cy + 0.5 * bh)
-            if (x2 - x1) * (y2 - y1) < 0.025:
+            if (x2 - x1) * (y2 - y1) < 0.005:
                 continue
-            raw.append((x1, y1, x2, y2, sc, self._id2label.get(cid, "")))
+            raw.append((x1, y1, x2, y2, sc, self._id2label.get(cid, ""), cid))
 
-        kept: list[tuple[float, float, float, float, float, str]] = []
-        for cand in raw:
-            if any(
-                _box_iou(cand[:4], k[:4]) >= self._nms_iou or _box_ios(cand[:4], k[:4]) >= 0.75
-                for k in kept
-            ):
-                continue
-            kept.append(cand)
-            if len(kept) >= max_boxes + 2:
-                break
-
-        if not kept:
-            return []
-
-        # если найден один крупный предмет на большую часть кадра — не дублируем полный кадр
-        if len(kept) == 1:
-            x1, y1, x2, y2, _, _ = kept[0]
-            if (x2 - x1) * (y2 - y1) >= self._skip_single_large_area:
-                return []
-
-        regions: list[DetectedRegion] = []
-        for x1, y1, x2, y2, sc, label in kept:
-            bw, bh = x2 - x1, y2 - y1
-            px, py = max(0.02, bw * 0.08), max(0.02, bh * 0.08)
-            nx1, ny1 = max(0.0, x1 - px), max(0.0, y1 - py)
-            nx2, ny2 = min(1.0, x2 + px), min(1.0, y2 + py)
-            if (nx2 - nx1) * (ny2 - ny1) > 0.80:
-                continue
-            ix1, iy1 = round(nx1 * w), round(ny1 * h)
-            ix2, iy2 = round(nx2 * w), round(ny2 * h)
-            if ix2 - ix1 >= 40 and iy2 - iy1 >= 40:
-                regions.append(DetectedRegion((ix1, iy1, ix2, iy2), sc, label))
-            if len(regions) >= max_boxes:
-                break
-        return regions
+        return _select_detected_regions(
+            raw,
+            w,
+            h,
+            max_boxes=max_boxes,
+            nms_iou=self._nms_iou,
+            skip_large_area=skip_limit,
+        )
 
 
 class OnnxVisionEmbedder:
@@ -521,6 +585,40 @@ def _normalize_query_item(
     return full_unit, reg_units, single_conf and len(reg_units) == 1
 
 
+def _pair_photo_passed_score(
+    q_full: np.ndarray,
+    q_regs: Sequence[np.ndarray],
+    c_full: np.ndarray,
+    c_regs: Sequence[np.ndarray],
+    *,
+    full_threshold: float,
+    region_threshold: float,
+    q_single_confident: bool = False,
+) -> float | None:
+    """сравнивает полный кадр и вырезки с раздельными порогами; возвращает лучший прошедший балл или None."""
+    if q_single_confident and len(q_regs) == 1 and len(c_regs) == 1:
+        crop_score = float(np.dot(q_regs[0], c_regs[0]))
+        return crop_score if crop_score >= region_threshold else None
+
+    full_score = float(np.dot(q_full, c_full))
+    region_score = -1.0
+    for qr in q_regs:
+        region_score = max(region_score, float(np.dot(qr, c_full)))
+    for cr in c_regs:
+        region_score = max(region_score, float(np.dot(q_full, cr)))
+    if q_regs and c_regs:
+        q_mat = np.vstack(q_regs)
+        c_mat = np.vstack(c_regs)
+        region_score = max(region_score, float((c_mat @ q_mat.T).max()))
+
+    best: float | None = None
+    if full_score >= full_threshold:
+        best = full_score
+    if region_score >= region_threshold:
+        best = region_score if best is None else max(best, region_score)
+    return best
+
+
 def _pair_photo_similarity(
     q_full: np.ndarray,
     q_regs: Sequence[np.ndarray],
@@ -529,28 +627,29 @@ def _pair_photo_similarity(
     *,
     q_single_confident: bool = False,
 ) -> float:
-    """сравнивает полный кадр и выделенные области; при уверенном одиночном предмете на обеих сторонах подавляет общий фон."""
-    if q_single_confident and len(q_regs) == 1 and len(c_regs) == 1:
-        return float(np.dot(q_regs[0], c_regs[0]))
-    best = float(np.dot(q_full, c_full))
-    for qr in q_regs:
-        best = max(best, float(np.dot(qr, c_full)))
-    for cr in c_regs:
-        best = max(best, float(np.dot(q_full, cr)))
-    if q_regs and c_regs:
-        q_mat = np.vstack(q_regs)
-        c_mat = np.vstack(c_regs)
-        best = max(best, float((c_mat @ q_mat.T).max()))
-    return best
+    """сравнивает полный кадр и выделенные области без порога; при уверенном одиночном предмете на обеих сторонах подавляет общий фон."""
+    score = _pair_photo_passed_score(
+        q_full,
+        q_regs,
+        c_full,
+        c_regs,
+        full_threshold=-2.0,
+        region_threshold=-2.0,
+        q_single_confident=q_single_confident,
+    )
+    assert score is not None
+    return score
 
 
 @dataclass
 class VisualSearch:
     embedder: Embedder
     threshold: float = 0.79
+    region_threshold: float = 0.81
+    multi_threshold: float = 0.82
     max_results: int = 50
     detector: ObjectDetector | None = None
-    max_query_regions: int = 4
+    max_query_regions: int = 6
     max_catalog_regions: int = 2
 
     @classmethod
@@ -571,6 +670,8 @@ class VisualSearch:
         return cls(
             OnnxVisionEmbedder(Path(path_str), settings.visual_model_version),
             threshold=settings.visual_search_threshold,
+            region_threshold=settings.visual_search_region_threshold,
+            multi_threshold=settings.visual_search_multi_threshold,
             max_results=settings.visual_search_max_results,
             detector=detector,
             max_query_regions=settings.visual_max_query_regions,
@@ -619,8 +720,15 @@ class VisualSearch:
         if not regions:
             return QueryPhotoVectors(full=_embed_clean_jpeg(self.embedder, photo.full), regions=())
 
-        crops = [full_img.crop(r.box) for r in regions]
-        single_conf = len(regions) == 1 and regions[0].score >= 0.50
+        crops = [_square_pad_crop(full_img.crop(r.box)) for r in regions]
+        fw, fh = full_img.size
+        first_box = regions[0].box
+        first_area = (
+            max(0, first_box[2] - first_box[0])
+            * max(0, first_box[3] - first_box[1])
+            / max(fw * fh, 1)
+        )
+        single_conf = len(regions) == 1 and regions[0].score >= 0.50 and first_area < 0.35
         if isinstance(self.embedder, OnnxVisionEmbedder):
             all_vecs = self.embedder.embed_images([full_img, *crops])
             return QueryPhotoVectors(
@@ -655,6 +763,7 @@ class VisualSearch:
     ) -> list[VisualMatch]:
         """ищет активные находки по 1..N снимкам запроса (полный кадр + выделенные области + подпись)."""
         norm_queries: list[tuple[np.ndarray, list[np.ndarray], bool]] = []
+        seen_queries: set[tuple[bytes, tuple[bytes, ...], bool]] = set()
         dim: int | None = None
         for raw_q in query_vectors:
             parsed = _normalize_query_item(raw_q)
@@ -665,9 +774,18 @@ class VisualSearch:
                 dim = int(q_full.size)
             elif int(q_full.size) != dim:
                 continue
+            dedup_key = (q_full.tobytes(), tuple(r.tobytes() for r in q_regs), q_sc)
+            if dedup_key in seen_queries:
+                continue
+            seen_queries.add(dedup_key)
             norm_queries.append((q_full, q_regs, q_sc))
         if not norm_queries or dim is None:
             return []
+
+        # раздельные пороги: 0.79 полный одиночный кадр, 0.81 вырезки одного кадра, 0.82 при 2–3 разных снимках
+        is_multi = len(norm_queries) > 1
+        full_thr = max(self.threshold, self.multi_threshold) if is_multi else self.threshold
+        reg_thr = max(full_thr, self.region_threshold)
 
         rows_full = (
             await conn.execute(
@@ -770,11 +888,14 @@ class VisualSearch:
         if not np.any(valid):
             return []
 
-        scores = np.full(len(listing_ids), -1.0, dtype=np.float32)
+        passed_scores: list[float | None] = [None] * len(listing_ids)
         if not has_any_regions:
             q_mat = np.vstack([qf for qf, _, _ in norm_queries])
             sim_matrix = (mat[valid] / norms[valid, None]) @ q_mat.T
-            scores[valid] = sim_matrix.max(axis=1)
+            raw_valid = sim_matrix.max(axis=1).tolist()
+            for idx, score_val in zip(np.flatnonzero(valid).tolist(), raw_valid, strict=True):
+                if score_val >= full_thr:
+                    passed_scores[idx] = float(score_val)
         else:
             unit_mat = np.zeros_like(mat)
             unit_mat[valid] = mat[valid] / norms[valid, None]
@@ -783,28 +904,33 @@ class VisualSearch:
                     continue
                 c_full = unit_mat[idx]
                 c_regs = cat_regions.get(object_keys[idx], ())
-                best_photo_score = -1.0
+                best_photo_score: float | None = None
                 for q_full, q_regs, q_sc in norm_queries:
-                    best_photo_score = max(
-                        best_photo_score,
-                        _pair_photo_similarity(
-                            q_full, q_regs, c_full, c_regs, q_single_confident=q_sc
-                        ),
+                    cand = _pair_photo_passed_score(
+                        q_full,
+                        q_regs,
+                        c_full,
+                        c_regs,
+                        full_threshold=full_thr,
+                        region_threshold=reg_thr,
+                        q_single_confident=q_sc,
                     )
-                scores[idx] = best_photo_score
+                    if cand is not None and (best_photo_score is None or cand > best_photo_score):
+                        best_photo_score = cand
+                passed_scores[idx] = best_photo_score
 
         best_by_listing: dict[int, tuple[float, int]] = {}
-        for lid, pos, score_val in zip(listing_ids, photo_positions, scores.tolist(), strict=True):
+        for lid, pos, score_val in zip(listing_ids, photo_positions, passed_scores, strict=True):
+            if score_val is None:
+                continue
             cur = best_by_listing.get(lid)
             if cur is None or score_val > cur[0] or (score_val == cur[0] and pos < cur[1]):
-                best_by_listing[lid] = (float(score_val), int(pos))
+                best_by_listing[lid] = (score_val, int(pos))
 
-        # сначала строгий отбор по визуальному порогу — подпись сама по себе карточку не вытаскивает
-        passed = [
-            (lid, sc, pos) for lid, (sc, pos) in best_by_listing.items() if sc >= self.threshold
-        ]
-        if not passed:
+        # сначала строгий отбор по визуальным порогам — подпись сама по себе карточку не вытаскивает
+        if not best_by_listing:
             return []
+        passed = [(lid, sc, pos) for lid, (sc, pos) in best_by_listing.items()]
 
         query_signals = extract_caption_signals(caption) if caption.strip() else None
         ranked: list[VisualMatch] = []
@@ -982,13 +1108,16 @@ def _detect_and_embed_regions(
         img = opened.convert("RGB")
     if isinstance(detector, OnnxDfineObjectDetector):
         regions = detector.detect_image(
-            img, max_boxes=max_boxes, min_confidence=max(0.45, detector._conf_threshold)
+            img,
+            max_boxes=max_boxes,
+            min_confidence=max(0.45, detector._conf_threshold),
+            skip_large_area=0.72,
         )
     else:
         regions = detector.detect_image(img, max_boxes=max_boxes)
     if not regions:
         return []
-    crops = [img.crop(r.box) for r in regions]
+    crops = [_square_pad_crop(img.crop(r.box)) for r in regions]
     return _embed_pil_crops(embedder, crops)
 
 

@@ -1,5 +1,6 @@
 """автотесты задачи 4.13 (поиск по фото на подменном эмбеддере, оба направления time ↔ telegram)."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -30,15 +31,17 @@ from tests.test_photos import MemoryStore, picture
 class _Isolated:
     def __init__(self, conn: AsyncConnection) -> None:
         self.conn = conn
+        self._lock = asyncio.Lock()
 
     @asynccontextmanager
     async def begin(self) -> AsyncIterator[AsyncConnection]:
-        async with self.conn.begin_nested():
+        async with self._lock, self.conn.begin_nested():
             yield self.conn
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[AsyncConnection]:
-        yield self.conn
+        async with self._lock:
+            yield self.conn
 
 
 class FakeEmbedder:
@@ -1485,6 +1488,336 @@ async def test_415_telegram_media_group_collector_and_poll_loop(
             await tx.rollback()
 
 
+@pytest.mark.parametrize("platform", ["telegram", "time"])
+@pytest.mark.parametrize("mode", ["cancel", "second"])
+async def test_415_inbox_cancel_and_second_photo_during_processing(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
+    mode: str,
+) -> None:
+    """4.15: отмена текстом «меню» и второе отдельное фото во время загрузки не дают лишней выдачи и не создают черновик."""
+    import json
+    from unittest.mock import MagicMock
+
+    from aiogram.types import Update
+    from pydantic import SecretStr
+
+    from app.run import listen, poll
+    from tests.test_adapters import tg_update
+
+    raw_imgs = {"green": picture("green"), "red": picture("red")}
+    embedder = FakeEmbedder("fake-inbox-415")
+    vis = VisualSearch(embedder, threshold=0.92)
+    store = MemoryStore()
+    user = uuid4().int % (10**12)
+    other_user = user + 1
+
+    def make_event(actor_id: int, idx: int, *, ref: str = "", text_val: str = "") -> object:
+        is_photo = bool(ref)
+        if platform == "time":
+            post = {
+                "user_id": str(actor_id),
+                "channel_id": str(actor_id),
+                "id": uuid4().hex,
+                "message": text_val,
+                "file_ids": [ref] if is_photo else [],
+            }
+            return json.dumps(
+                {
+                    "event": "posted",
+                    "data": {
+                        "channel_type": "D",
+                        "sender_name": "test",
+                        "post": json.dumps(post),
+                    },
+                }
+            )
+        data = tg_update(with_photo=is_photo).model_dump(by_alias=True, exclude_none=True)
+        m = data["message"]
+        m["from"]["id"] = actor_id
+        m["chat"]["id"] = actor_id
+        m["message_id"] = 20 + idx
+        data["update_id"] = 200 + idx
+        m.pop("caption", None)
+        if is_photo:
+            m["photo"][0]["file_id"] = ref
+        else:
+            m["text"] = text_val
+        return Update.model_validate(data)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            pub_photos = Photos(store, AsyncMock(side_effect=lambda fid: raw_imgs[fid]))
+            green_id = await _publish_found_with_photos(
+                db, "time", uuid4().hex, "c-pub", pub_photos, "зелёный термос, B528", ("green",)
+            )
+            red_id = await _publish_found_with_photos(
+                db, "telegram", uuid4().hex, "c-pub", pub_photos, "красный рюкзак, N301", ("red",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 2
+
+            # оба пользователя на экране «по фото»
+            await _send(db, platform, str(user), str(user), pub_photos, vis, action="l:photo")
+            await _send(
+                db, platform, str(other_user), str(other_user), pub_photos, vis, action="l:photo"
+            )
+
+            pending: list[object] = [
+                make_event(user, 0, ref="first_green"),
+                make_event(other_user, 1, ref="other_red"),
+            ]
+            delivered_by_actor: dict[str, list[Screen]] = {str(user): [], str(other_user): []}
+
+            async def slow_download(fid: str) -> bytes:
+                if fid == "first_green":
+                    if mode == "cancel":
+                        pending.append(make_event(user, 2, text_val="меню"))
+                    else:
+                        pending.append(make_event(user, 2, ref="second_red"))
+                    await asyncio.sleep(0.15)
+                    return raw_imgs["green"]
+                return raw_imgs["red"]
+
+            ph = Photos(store, slow_download)
+
+            async def fake_updates(**_kw: object) -> list[object]:
+                if pending:
+                    return [pending.pop(0)]
+                raise asyncio.CancelledError
+
+            async def fake_incoming() -> AsyncIterator[object]:
+                while pending:
+                    yield pending.pop(0)
+                raise asyncio.CancelledError
+
+            async def capture(*args: object, **_kwargs: object) -> None:
+                ev = args[1]
+                sc = args[3] if platform == "telegram" else args[2]
+                assert isinstance(ev, Event) and isinstance(sc, Screen)
+                delivered_by_actor[ev.actor].append(sc)
+
+            bot = MagicMock()
+            bot.id = 88
+            bot.__aenter__ = AsyncMock(return_value=bot)
+            bot.__aexit__ = AsyncMock(return_value=None)
+            bot.get_updates = AsyncMock(side_effect=fake_updates)
+            socket = MagicMock()
+            socket.__aenter__ = AsyncMock(return_value=fake_incoming())
+            socket.__aexit__ = AsyncMock(return_value=None)
+
+            monkeypatch.setattr("app.run.Bot", lambda _tok: bot)
+            monkeypatch.setattr("app.run.time.client", lambda _s: bot)
+            monkeypatch.setattr("app.run.time.socket", lambda _api: socket)
+            monkeypatch.setattr("app.run.time.identity", AsyncMock(return_value="bot"))
+            monkeypatch.setattr(Photos, "configured", classmethod(lambda cls, s, f: ph))
+            monkeypatch.setattr(VisualSearch, "configured", classmethod(lambda cls, s: vis))
+            monkeypatch.setattr("app.run.start_cleanup", lambda *_a, **_kw: None)
+            monkeypatch.setattr("app.run." + platform + ".reply", capture)
+
+            drafts_before = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_before = await conn.scalar(text("SELECT count(*) FROM listings"))
+
+            with pytest.raises(asyncio.CancelledError):
+                await (poll if platform == "telegram" else listen)(
+                    Settings(telegram_bot_token=SecretStr("123:test")), db
+                )
+
+            drafts_after = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_after = await conn.scalar(text("SELECT count(*) FROM listings"))
+            assert drafts_after == drafts_before
+            assert listings_after == listings_before
+
+            # второй пользователь не пострадал от действий первого и получил свою находку red_id
+            other_screens = delivered_by_actor[str(other_user)]
+            assert [s.step.split(":")[0] for s in other_screens] == ["browse"]
+            assert other_screens[0].stream and other_screens[0].stream.card_ids == (red_id,)
+
+            user_screens = delivered_by_actor[str(user)]
+            if mode == "cancel":
+                assert [s.step.split(":")[0] for s in user_screens] == ["home"]
+            else:
+                # второе отдельное фото заменило первое без склейки и без создания черновика: только red_id, не green_id!
+                assert [s.step.split(":")[0] for s in user_screens] == ["browse"]
+                assert user_screens[0].stream and user_screens[0].stream.card_ids == (red_id,)
+                assert green_id not in user_screens[0].stream.card_ids
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize("platform", ["telegram", "time"])
+@pytest.mark.parametrize("mode", ["duplicate", "old_duplicate", "repeat_after"])
+async def test_415_inbox_replay_duplicate_does_not_cancel_active_search(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
+    mode: str,
+) -> None:
+    """4.15: повторная доставка текущего или старого события во время поиска не отменяет активную задачу и даёт ровно одну выдачу."""
+    import json
+    from unittest.mock import MagicMock
+
+    from aiogram.types import Update
+    from pydantic import SecretStr
+
+    from app.run import listen, poll
+    from tests.test_adapters import tg_update
+
+    raw_imgs = {"red": picture("red")}
+    embedder = FakeEmbedder("fake-replay-415")
+    vis = VisualSearch(embedder, threshold=0.92)
+    store = MemoryStore()
+    user = uuid4().int % (10**12)
+
+    def make_event(idx: int, *, ref: str = "", text_val: str = "") -> object:
+        is_photo = bool(ref)
+        if platform == "time":
+            post = {
+                "user_id": str(user),
+                "channel_id": str(user),
+                "id": uuid4().hex,
+                "message": text_val,
+                "file_ids": [ref] if is_photo else [],
+            }
+            return json.dumps(
+                {
+                    "event": "posted",
+                    "data": {
+                        "channel_type": "D",
+                        "sender_name": "test",
+                        "post": json.dumps(post),
+                    },
+                }
+            )
+        data = tg_update(with_photo=is_photo).model_dump(by_alias=True, exclude_none=True)
+        m = data["message"]
+        m["from"]["id"] = user
+        m["chat"]["id"] = user
+        m["message_id"] = 30 + idx
+        data["update_id"] = 300 + idx
+        m.pop("caption", None)
+        if is_photo:
+            m["photo"][0]["file_id"] = ref
+        else:
+            m["text"] = text_val
+        return Update.model_validate(data)
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            pub_photos = Photos(store, AsyncMock(side_effect=lambda fid: raw_imgs[fid]))
+            red_id = await _publish_found_with_photos(
+                db, "telegram", uuid4().hex, "c-pub", pub_photos, "красный рюкзак, N301", ("red",)
+            )
+            assert await index_missing_embeddings(db, store, embedder, limit=10) == 1
+            await _send(db, platform, str(user), str(user), pub_photos, vis, action="l:photo")
+
+            first = make_event(0, ref="pic_red")
+            old_menu = make_event(1, text_val="меню")
+            if mode == "old_duplicate":
+                old_id = (
+                    json.loads(json.loads(str(old_menu))["data"]["post"])["id"]
+                    if platform == "time"
+                    else str(old_menu.update_id)  # type: ignore[attr-defined]
+                )
+                await conn.execute(
+                    text("""
+                        INSERT INTO processed_events(account_id, event_id)
+                        SELECT id, :eid FROM user_accounts
+                        WHERE platform=:p AND external_id=:uid
+                        ON CONFLICT DO NOTHING
+                    """),
+                    {"p": platform, "eid": old_id, "uid": str(user)},
+                )
+
+            pending: list[object] = [first]
+            delivered: list[Screen] = []
+            done = asyncio.Event()
+            replayed_after = False
+
+            async def slow_download(_fid: str) -> bytes:
+                if mode == "duplicate":
+                    pending.append(first)
+                elif mode == "old_duplicate":
+                    pending.append(old_menu)
+                await asyncio.sleep(0.15)
+                return raw_imgs["red"]
+
+            ph = Photos(store, slow_download)
+
+            async def fake_updates(**_kw: object) -> list[object]:
+                nonlocal replayed_after
+                if mode == "repeat_after" and not pending and not replayed_after:
+                    await asyncio.wait_for(done.wait(), timeout=3)
+                    replayed_after = True
+                    return [first]
+                if pending:
+                    return [pending.pop(0)]
+                raise asyncio.CancelledError
+
+            async def fake_incoming() -> AsyncIterator[object]:
+                while pending:
+                    yield pending.pop(0)
+                if mode == "repeat_after":
+                    await asyncio.wait_for(done.wait(), timeout=3)
+                    yield first
+                raise asyncio.CancelledError
+
+            async def capture(*args: object, **_kwargs: object) -> None:
+                sc = args[3] if platform == "telegram" else args[2]
+                assert isinstance(sc, Screen)
+                delivered.append(sc)
+                done.set()
+
+            bot = MagicMock()
+            bot.id = 88
+            bot.__aenter__ = AsyncMock(return_value=bot)
+            bot.__aexit__ = AsyncMock(return_value=None)
+            bot.get_updates = AsyncMock(side_effect=fake_updates)
+            socket = MagicMock()
+            socket.__aenter__ = AsyncMock(return_value=fake_incoming())
+            socket.__aexit__ = AsyncMock(return_value=None)
+
+            monkeypatch.setattr("app.run.Bot", lambda _tok: bot)
+            monkeypatch.setattr("app.run.time.client", lambda _s: bot)
+            monkeypatch.setattr("app.run.time.socket", lambda _api: socket)
+            monkeypatch.setattr("app.run.time.identity", AsyncMock(return_value="bot"))
+            monkeypatch.setattr(Photos, "configured", classmethod(lambda cls, s, f: ph))
+            monkeypatch.setattr(VisualSearch, "configured", classmethod(lambda cls, s: vis))
+            monkeypatch.setattr("app.run.start_cleanup", lambda *_a, **_kw: None)
+            monkeypatch.setattr("app.run." + platform + ".reply", capture)
+
+            drafts_before = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_before = await conn.scalar(text("SELECT count(*) FROM listings"))
+
+            with pytest.raises(asyncio.CancelledError):
+                await (poll if platform == "telegram" else listen)(
+                    Settings(telegram_bot_token=SecretStr("123:test")), db
+                )
+
+            assert await conn.scalar(text("SELECT count(*) FROM drafts")) == drafts_before
+            assert await conn.scalar(text("SELECT count(*) FROM listings")) == listings_before
+            assert [s.step.split(":")[0] for s in delivered] == ["browse"]
+            assert delivered[0].stream and delivered[0].stream.card_ids == (red_id,)
+            row = (
+                await conn.execute(
+                    text("""
+                        SELECT step, (pending_reply ? 'visual_req') AS has_req
+                        FROM user_accounts WHERE platform=:p AND external_id=:uid
+                    """),
+                    {"p": platform, "uid": str(user)},
+                )
+            ).one()
+            assert row.step.startswith("browse:") and not row.has_req
+        finally:
+            await tx.rollback()
+
+
 @pytest.mark.parametrize(("source", "target"), DIRECTIONS)
 async def test_416_caption_reranking_case_yo_missing_brand_typo_threshold_and_privacy(
     engine: AsyncEngine, source: Platform, target: Platform
@@ -1913,7 +2246,7 @@ async def test_417_real_onnx_detector_and_siglip_cluttered_desk(engine: AsyncEng
     store = MemoryStore()
     photos = Photos(store, AsyncMock(side_effect=lambda ref: file_map[ref]))
     embedder = OnnxVisionEmbedder(siglip_path, "siglip2-base-v1")
-    detector = OnnxDfineObjectDetector(det_path, "dfine-s-obj365-v1", conf_threshold=0.30)
+    detector = OnnxDfineObjectDetector(det_path, "dfine-s-obj365-v2", conf_threshold=0.22)
 
     async with engine.connect() as conn:
         tx = await conn.begin()
@@ -1940,3 +2273,223 @@ async def test_417_real_onnx_detector_and_siglip_cluttered_desk(engine: AsyncEng
             assert list(found.stream.card_ids) == [lid]
         finally:
             await tx.rollback()
+
+
+async def test_415_417_split_thresholds_single_region_multi_and_repeats(
+    engine: AsyncEngine,
+) -> None:
+    """раздельные пороги: 0.79 полное одиночное, 0.81 вырезки одиночного, 0.82 при 2–3 разных фото; повторы считаются один раз."""
+    import math
+
+    from app.services.visual_search import QueryPhotoVectors
+
+    def unit_for_cos(c: float) -> list[float]:
+        return [c, math.sqrt(max(0.0, 1.0 - c * c)), 0.0]
+
+    class _UnitEmbedder:
+        model_version = "unit-3d-v1"
+
+        def embed_path(self, path: Path) -> list[float]:
+            return [1.0, 0.0, 0.0]
+
+    class _StubDetector:
+        detector_version = "stub-det-v1"
+
+        def detect_image(self, img: object, *, max_boxes: int = 4) -> list[object]:
+            return []
+
+    raw_imgs = {"p": picture("red")}
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    vis = VisualSearch(
+        _UnitEmbedder(),
+        threshold=0.79,
+        region_threshold=0.81,
+        multi_threshold=0.82,
+        detector=_StubDetector(),  # type: ignore[arg-type]
+    )
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+
+            async def make_listing(
+                desc: str,
+                full_cos_list: list[float],
+                reg_cos_by_pos: dict[int, list[float]] | None = None,
+            ) -> int:
+                refs = tuple("p" for _ in full_cos_list)
+                lid = await _publish_found_with_photos(
+                    db, "telegram", author, "c-pub", photos, desc, refs
+                )
+                rows = (
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT object_key, position, digest FROM listing_photos WHERE listing_id=:lid ORDER BY position"
+                            ),
+                            {"lid": lid},
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                for row, c_val in zip(rows, full_cos_list, strict=True):
+                    await conn.execute(
+                        text("""
+                            INSERT INTO photo_embeddings(
+                                object_key, model_version, photo_digest, vector, indexed_at,
+                                regions_detector_version, regions_digest
+                            )
+                            VALUES (:k, :mv, :d, :v, now(), :dv, :d)
+                        """),
+                        {
+                            "k": row["object_key"],
+                            "mv": "unit-3d-v1",
+                            "d": row["digest"],
+                            "v": unit_for_cos(c_val),
+                            "dv": "stub-det-v1",
+                        },
+                    )
+                    for r_idx, rc in enumerate(
+                        (reg_cos_by_pos or {}).get(int(row["position"]), []), 1
+                    ):
+                        await conn.execute(
+                            text("""
+                                INSERT INTO photo_region_embeddings(
+                                    object_key, region_idx, model_version, detector_version,
+                                    photo_digest, vector, indexed_at
+                                )
+                                VALUES (:k, :idx, :mv, :dv, :d, :v, now())
+                            """),
+                            {
+                                "k": row["object_key"],
+                                "idx": r_idx,
+                                "mv": "unit-3d-v1",
+                                "dv": "stub-det-v1",
+                                "d": row["digest"],
+                                "v": unit_for_cos(rc),
+                            },
+                        )
+                return lid
+
+            # 1) полные кадры: 0.78 (ниже 0.79), 0.80 (между 0.79 и 0.82), 0.825 (выше 0.82)
+            id_078 = await make_listing("чёрный термос stanley, B528", [0.78])
+            id_080 = await make_listing("синий термос, N301", [0.80])
+            id_0825 = await make_listing("красный рюкзак, B511", [0.825])
+            # 2) только вырезка каталога: 0.805 (ниже 0.81) и 0.815 (между 0.81 и 0.82)
+            id_reg_0805 = await make_listing("белый пенал, B528", [0.50], {1: [0.805]})
+            id_reg_0815 = await make_listing("зелёный пенал, N301", [0.50], {1: [0.815]})
+            # 3) двухкадровое объявление: кадр 1 только с непрошедшей вырезкой 0.805, кадр 2 с полным 0.795 -> выбрать кадр 2!
+            id_two_frames = await make_listing("серый шарф, B528", [0.50, 0.795], {1: [0.805]})
+            # 4) подавление общего фона при одиночном уверенном кропе на обеих сторонах (full=0.95, crop=0.805 vs 0.815)
+            id_bg_0805 = await make_listing("фонарик, B528", [0.95], {1: [0.805]})
+
+            q_axis = QueryPhotoVectors(full=[1.0, 0.0, 0.0], regions=())
+            q_other = QueryPhotoVectors(full=[0.0, 0.0, 1.0], regions=())
+            q_third = QueryPhotoVectors(full=[0.0, 0.0, -1.0], regions=())
+
+            # A. 1 полное фото: проходят >= 0.79 (полные) и >= 0.81 (вырезки каталога)
+            res1 = await vis.search_similar_many(conn, [q_axis])
+            by_id1 = {m.listing_id: m for m in res1}
+            assert id_078 not in by_id1
+            assert id_reg_0805 not in by_id1
+            assert id_080 in by_id1 and pytest.approx(by_id1[id_080].score, abs=1e-4) == 0.80
+            assert id_0825 in by_id1
+            assert (
+                id_reg_0815 in by_id1
+                and pytest.approx(by_id1[id_reg_0815].score, abs=1e-4) == 0.815
+            )
+            assert id_two_frames in by_id1
+            assert by_id1[id_two_frames].photo_position == 2
+            assert pytest.approx(by_id1[id_two_frames].score, abs=1e-4) == 0.795
+
+            # B. 1 фото с непрошедшей подписью: подпись НЕ вытаскивает id_078 и НЕ фильтрует несовпадающий цвет id_080
+            res1_cap = await vis.search_similar_many(
+                conn, [q_axis], caption="чёрный термос stanley"
+            )
+            ids1_cap = [m.listing_id for m in res1_cap]
+            assert id_078 not in ids1_cap
+            assert id_080 in ids1_cap  # «синий» не отброшен жёстко при подписи «чёрный»!
+
+            # C. 1 фото с уверенным одиночным кропом на запросе: общий фон 0.95 подавлен, crop 0.805 < 0.81 не проходит, crop 0.815 >= 0.81 проходит
+            q_single_conf = QueryPhotoVectors(
+                full=[1.0, 0.0, 0.0], regions=([1.0, 0.0, 0.0],), single_confident=True
+            )
+            res_sc = {m.listing_id: m for m in await vis.search_similar_many(conn, [q_single_conf])}
+            assert id_bg_0805 not in res_sc
+            assert id_reg_0805 not in res_sc
+            assert id_reg_0815 in res_sc
+
+            # D. 2 и 3 разных фото -> общий порог 0.82 для полных кадров И для вырезок (id_080 и id_reg_0815 отсекаются, id_0825 проходит)
+            for multi_q in ([q_axis, q_other], [q_axis, q_other, q_third]):
+                res_m = {m.listing_id: m for m in await vis.search_similar_many(conn, multi_q)}
+                assert id_078 not in res_m
+                assert id_080 not in res_m
+                assert id_reg_0805 not in res_m
+                assert id_reg_0815 not in res_m
+                assert id_two_frames not in res_m
+                assert id_0825 in res_m
+
+            # E. повторы одного снимка учитываются один раз (остаются пороги 0.79 / 0.81!)
+            res_dup = {
+                m.listing_id: m
+                for m in await vis.search_similar_many(conn, [q_axis, q_axis, q_axis])
+            }
+            assert id_080 in res_dup
+            assert id_reg_0815 in res_dup
+            assert id_reg_0805 not in res_dup
+
+            # F. через dispatch два одинаковых файла (sha256-дедупликация) тоже идут по порогам 1 фото (0.79 / 0.81)
+            seeker = uuid4().hex
+            await _send(db, "telegram", seeker, "c-s", photos, vis, action="l:photo")
+            dup_screen = await _send(db, "telegram", seeker, "c-s", photos, vis, files=("p", "p"))
+            assert dup_screen is not None and dup_screen.stream is not None
+            assert id_080 in dup_screen.stream.card_ids
+            assert id_reg_0815 in dup_screen.stream.card_ids
+            assert id_reg_0805 not in dup_screen.stream.card_ids
+        finally:
+            await tx.rollback()
+
+
+def test_417_small_object_region_selection_and_square_pad() -> None:
+    """4.17 v2: мелкие предметы (1.3%), плотный 3% отступ, умный IoS на тетради, hero-защита и квадратное дополнение."""
+    from PIL import Image
+
+    from app.services.visual_search import _box_iou, _select_detected_regions, _square_pad_crop
+
+    # 1) мелкий предмет ~1.3% (64x64 на 640x480) сохраняется, а плотный 3% отступ не раздувает рамку фоном
+    small_raw = [(0.85, 0.80, 0.95, 0.9333, 0.25, "Cup", 12)]
+    regs = _select_detected_regions(small_raw, 640, 480)
+    assert len(regs) == 1
+    orig_px = (round(0.85 * 640), round(0.80 * 480), round(0.95 * 640), round(0.9333 * 480))
+    assert _box_iou(regs[0].box, orig_px) >= 0.88
+
+    # 2) мелкий предмет поверх тетради (IoS=1.0, другой класс, ratio < 0.45) НЕ подавляется тетрадью
+    notebook_and_earbuds = [
+        (0.05, 0.60, 0.32, 0.95, 0.80, "Book", 5),  # ~9.5% кадра
+        (0.10, 0.68, 0.22, 0.82, 0.35, "Head Phone", 99),  # ~1.7% внутри тетради
+    ]
+    kept_both = _select_detected_regions(notebook_and_earbuds, 640, 480)
+    assert [r.label for r in kept_both] == ["Book", "Head Phone"]
+
+    # 3) чистый одиночный крупный предмет (>= 45% кадра) + вложенная деталь внутри него -> пусто (hero-защита)
+    hero_and_part = [
+        (0.10, 0.10, 0.85, 0.85, 0.92, "Backpack", 20),  # 56.25% кадра
+        (0.35, 0.35, 0.50, 0.50, 0.40, "Buckle", 77),  # деталь внутри рюкзака
+    ]
+    assert _select_detected_regions(hero_and_part, 640, 480, skip_large_area=0.45) == []
+    # в каталоге (skip_large_area=0.72) крупный предмет 56% получает свою плотную вырезку, а деталь подавляется
+    cat_kept = _select_detected_regions(hero_and_part, 640, 480, skip_large_area=0.72)
+    assert [r.label for r in cat_kept] == ["Backpack"]
+
+    # 4) _square_pad_crop не трогает почти квадратные вырезки (<= 1.35) и дополняет вытянутые (2:1) медианным цветом края
+    near_sq = Image.new("RGB", (120, 100), (20, 30, 40))
+    assert _square_pad_crop(near_sq).size == (120, 100)
+    tall = Image.new("RGB", (80, 160), (200, 180, 160))
+    padded = _square_pad_crop(tall)
+    assert padded.size == (160, 160)
+    assert padded.getpixel((0, 80)) == (200, 180, 160)

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from uuid import uuid4
 
@@ -42,6 +42,17 @@ MAX_VISUAL_QUERY_PHOTOS = 3
 MAX_REMEMBERED_VISUAL_ALBUMS = 10
 
 
+@dataclass(frozen=True)
+class PendingVisualQuery:
+    """зафиксированный в бд запрос визуального поиска для выполнения вне цикла чтения событий."""
+
+    actor: int
+    file_refs: tuple[str, ...]
+    total_sent: int
+    caption: str
+    visual_req_id: str
+
+
 def _recent_visual_albums(pending: dict[str, object]) -> list[str]:
     albums: list[str] = []
     raw_list = pending.get("visual_albums")
@@ -60,6 +71,40 @@ def _with_visual_album(pending: dict[str, object], album: str) -> list[str]:
     if album and album not in albums:
         albums.append(album)
     return albums[-MAX_REMEMBERED_VISUAL_ALBUMS:]
+
+
+async def is_replayed_event(engine: AsyncEngine, event: Event) -> bool:
+    """проверяет без записи в бд, что событие уже учтено, аккаунт заблокирован или альбом уже учтён."""
+    keys = list(dict.fromkeys([event.key, *event.extra_keys]))
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text("""
+                SELECT a.pending_reply, u.blocked,
+                       NOT EXISTS(
+                           SELECT 1
+                           FROM unnest(CAST(:keys AS text[])) AS k(event_id)
+                           WHERE NOT EXISTS(
+                               SELECT 1 FROM processed_events pe
+                               WHERE pe.account_id = a.id AND pe.event_id = k.event_id
+                           )
+                       ) AS all_seen
+                FROM user_accounts a
+                JOIN users u ON u.id = a.user_id
+                WHERE a.platform = :platform AND a.external_id = :actor
+            """),
+                {"platform": event.platform, "actor": event.actor, "keys": keys},
+            )
+        ).one_or_none()
+    if row is None:
+        return False
+    if row.blocked or row.all_seen:
+        return True
+    if event.album:
+        pending = row.pending_reply if isinstance(row.pending_reply, dict) else {}
+        if event.album in _recent_visual_albums(pending):
+            return True
+    return False
 
 
 def _collect_event_captions(event: Event) -> list[str]:
@@ -182,12 +227,58 @@ async def _run_visual_query(
     return screen, original
 
 
-async def dispatch(
+async def _finalize_screen(
+    engine: AsyncEngine,
+    actor: int,
+    screen: Screen,
+    original: str,
+    photos: Photos | None,
+    *,
+    rejected: bool = False,
+) -> Screen:
+    if not photos:
+        if screen.messages:
+            adjusted = tuple(
+                replace(sub, text="фото временно недоступно.\n" + sub.text, photo_ref=None)
+                if sub.photo_ref
+                else sub
+                for sub in screen.messages
+            )
+            return replace(screen, messages=adjusted)
+        if screen.photo_ref:
+            return replace(screen, text="фото временно недоступно.\n" + screen.text, photo_ref=None)
+    if photos and not rejected:
+        previous_step = screen.step
+        screen = await photos.render(engine, actor, screen)
+        if previous_step != screen.step or original != json.dumps(
+            [b.action for b in screen.buttons]
+        ):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("""
+                    UPDATE user_accounts SET actions=CAST(:buttons AS jsonb),step=:new_step
+                    WHERE id=:actor AND step=:step AND actions=CAST(:old AS jsonb)
+                """),
+                    {
+                        "actor": actor,
+                        "step": previous_step,
+                        "new_step": screen.step,
+                        "old": original,
+                        "buttons": json.dumps([b.action for b in screen.buttons]),
+                    },
+                )
+    if photos:
+        await collect(photos.store, engine)
+    return screen
+
+
+async def begin_dispatch(
     engine: AsyncEngine,
     event: Event,
     photos: Photos | None = None,
     visual: VisualSearch | None = None,
-) -> Screen | None:
+) -> Screen | PendingVisualQuery | None:
+    """выполняет быструю фазу обработки события; долгий визуальный поиск возвращает как PendingVisualQuery."""
     silent = False
     stage_ref: tuple[int, int] | None = None
     visual_query_files: tuple[str, ...] = ()
@@ -426,18 +517,13 @@ async def dispatch(
                 )
 
     if visual_query_files:
-        screen, original = await _run_visual_query(
-            engine,
-            actor,
-            visual_query_files,
-            visual_total_sent,
-            visual_caption,
-            visual_req_id,
-            photos,
-            visual,
+        return PendingVisualQuery(
+            actor=actor,
+            file_refs=visual_query_files,
+            total_sent=visual_total_sent,
+            caption=visual_caption,
+            visual_req_id=visual_req_id,
         )
-        if screen is None:
-            return None
 
     if silent:
         if photos and stage_ref:
@@ -450,37 +536,38 @@ async def dispatch(
         return None
 
     assert screen is not None
-    if not photos:
-        if screen.messages:
-            adjusted = tuple(
-                replace(sub, text="фото временно недоступно.\n" + sub.text, photo_ref=None)
-                if sub.photo_ref
-                else sub
-                for sub in screen.messages
-            )
-            return replace(screen, messages=adjusted)
-        if screen.photo_ref:
-            return replace(screen, text="фото временно недоступно.\n" + screen.text, photo_ref=None)
-    if photos and not rejected:
-        previous_step = screen.step
-        screen = await photos.render(engine, actor, screen)
-        if previous_step != screen.step or original != json.dumps(
-            [b.action for b in screen.buttons]
-        ):
-            async with engine.begin() as conn:
-                await conn.execute(
-                    text("""
-                    UPDATE user_accounts SET actions=CAST(:buttons AS jsonb),step=:new_step
-                    WHERE id=:actor AND step=:step AND actions=CAST(:old AS jsonb)
-                """),
-                    {
-                        "actor": actor,
-                        "step": previous_step,
-                        "new_step": screen.step,
-                        "old": original,
-                        "buttons": json.dumps([b.action for b in screen.buttons]),
-                    },
-                )
-    if photos:
-        await collect(photos.store, engine)
-    return screen
+    return await _finalize_screen(engine, actor, screen, original, photos, rejected=rejected)
+
+
+async def finish_visual_dispatch(
+    engine: AsyncEngine,
+    pending: PendingVisualQuery,
+    photos: Photos | None = None,
+    visual: VisualSearch | None = None,
+) -> Screen | None:
+    """завершает отложенный визуальный поиск, возвращая None при отмене запроса."""
+    screen, original = await _run_visual_query(
+        engine,
+        pending.actor,
+        pending.file_refs,
+        pending.total_sent,
+        pending.caption,
+        pending.visual_req_id,
+        photos,
+        visual,
+    )
+    if screen is None:
+        return None
+    return await _finalize_screen(engine, pending.actor, screen, original, photos, rejected=False)
+
+
+async def dispatch(
+    engine: AsyncEngine,
+    event: Event,
+    photos: Photos | None = None,
+    visual: VisualSearch | None = None,
+) -> Screen | None:
+    result = await begin_dispatch(engine, event, photos, visual)
+    if isinstance(result, PendingVisualQuery):
+        return await finish_visual_dispatch(engine, result, photos, visual)
+    return result
