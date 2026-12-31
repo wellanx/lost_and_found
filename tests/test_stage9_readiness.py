@@ -179,8 +179,12 @@ async def test_backup_and_restore_in_clean_database_without_sending(
     engine: AsyncEngine, tmp_path: Path
 ) -> None:
     img = picture("blue")
-    host_dir = Path(os.getcwd()) / ".local" / "data"
-    restore_url = f"postgresql+asyncpg://lost@/restore59_test?host={host_dir}&port=55433"
+    restore_url = os.environ.get("RESTORE_TEST_DATABASE_URL")
+    if not restore_url:
+        host_dir = Path(os.getcwd()) / ".local" / "data"
+        if not (host_dir / ".s.PGSQL.55433").exists():
+            pytest.skip("restore59_test не настроена")
+        restore_url = f"postgresql+asyncpg://lost@/restore59_test?host={host_dir}&port=55433"
     restore_engine = create_async_engine(restore_url, hide_parameters=True)
     try:
         async with restore_engine.connect() as conn:

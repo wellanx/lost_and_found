@@ -3029,12 +3029,11 @@ async def test_425_v3_dense_real_onnx_search_and_rollback_to_v2(engine: AsyncEng
             await tx.rollback()
 
 
-def _dense_rule(**kwargs: float) -> VisualSearch:
+def _dense_rule() -> VisualSearch:
     return VisualSearch(
         backend="v3_dense",
         dense_threshold=0.192588,
         dense_multi_threshold=0.248143,
-        **kwargs,
     )
 
 
@@ -3071,7 +3070,7 @@ def test_417_visual_empty_screen_hints_to_retake_small_item_with_and_without_cam
     from app.services.browse import View
 
     for filters in ({"visual": "1"}, {"visual": "1", "campus": "ct"}):
-        screen = empty_results(View("tok", "list", [], filters))  # type: ignore[arg-type]
+        screen = empty_results(View("tok", "list", [], filters))
         assert "похожих находок не нашлось" in screen.text
         assert VISUAL_SMALL_ITEM_HINT in screen.text
         assert any(b.action == "l:photo" for b in screen.buttons)
