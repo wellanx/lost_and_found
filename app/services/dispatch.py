@@ -31,9 +31,11 @@ from app.services.browse import start
 from app.services.catalog import Catalog
 from app.services.photos import FILE_ERRORS, Photos, collect
 from app.services.uploads import receive
+from app.services.visual_dense import DenseQueryPhoto
 from app.services.visual_search import (
     QueryPhotoVectors,
     VisualImageReadError,
+    VisualMatch,
     VisualSearch,
     VisualSearchUnavailableError,
 )
@@ -154,17 +156,77 @@ async def _run_visual_query(
     photos: Photos | None,
     visual: VisualSearch | None,
 ) -> tuple[Screen | None, str]:
-    """выполняет локальный визуальный поиск по 1..3 фото вне транзакции бд, проверяя отмену перед выдачей."""
+    """выполняет локальный визуальный поиск по 1..3 фото вне транзакции бд, проверяя отмену между снимками и этапами."""
     query_vecs: list[QueryPhotoVectors] = []
+    dense_queries: list[DenseQueryPhoto] = []
+    dense_matches: list[VisualMatch] | None = None
     used_count = 0
     model_unavailable = False
     err_screen: Screen | None = None
 
+    async def _still_active() -> bool:
+        async with engine.connect() as chk_conn:
+            pending_val = await chk_conn.scalar(
+                text("SELECT pending_reply FROM user_accounts WHERE id=:id"),
+                {"id": actor},
+            )
+        cur_p = pending_val if isinstance(pending_val, dict) else {}
+        return cur_p.get("visual_req") == visual_req_id
+
     if visual is None or photos is None:
         err_screen = visual_unavailable_screen()
+    elif visual.is_dense:
+        seen_raw_digests: set[str] = set()
+        seen_clean_digests: set[str] = set()
+        for file_ref in file_refs:
+            if not await _still_active():
+                return None, "[]"
+            try:
+                raw = await asyncio.wait_for(photos.fetch(file_ref), timeout=30.0)
+            except (*FILE_ERRORS, httpx.HTTPError, TelegramAPIError, OSError, TimeoutError):
+                continue
+            raw_digest = sha256(raw).hexdigest()
+            if raw_digest in seen_raw_digests:
+                used_count += 1
+                continue
+            seen_raw_digests.add(raw_digest)
+            try:
+                dq = await asyncio.to_thread(visual.prepare_dense_query, raw)
+            except VisualImageReadError:
+                continue
+            except VisualSearchUnavailableError:
+                model_unavailable = True
+                break
+            used_count += 1
+            if dq.clean_digest in seen_clean_digests:
+                continue
+            seen_clean_digests.add(dq.clean_digest)
+            dense_queries.append(dq)
+
+        if model_unavailable and not dense_queries:
+            err_screen = visual_unavailable_screen()
+        elif not dense_queries:
+            err_screen = visual_read_error_screen()
+        else:
+            try:
+                dense_matches = await visual.search_dense_many(
+                    engine,
+                    dense_queries,
+                    caption=caption,
+                    check_still_active=_still_active,
+                )
+            except VisualSearchUnavailableError:
+                err_screen = visual_unavailable_screen()
+            except VisualImageReadError:
+                err_screen = visual_read_error_screen()
+            else:
+                if dense_matches is None:
+                    return None, "[]"
     else:
         seen_digests: dict[str, QueryPhotoVectors] = {}
         for file_ref in file_refs:
+            if not await _still_active():
+                return None, "[]"
             try:
                 raw = await asyncio.wait_for(photos.fetch(file_ref), timeout=30.0)
             except (*FILE_ERRORS, httpx.HTTPError, TelegramAPIError, OSError, TimeoutError):
@@ -202,7 +264,10 @@ async def _run_visual_query(
             screen = err_screen
         else:
             assert visual is not None
-            matches = await visual.search_similar_many(conn, query_vecs, caption=caption)
+            if visual.is_dense:
+                matches = dense_matches or []
+            else:
+                matches = await visual.search_similar_many(conn, query_vecs, caption=caption)
             vfilters: Filters = {"visual": "1"}
             if matches:
                 vfilters["visual_ids"] = ",".join(str(m.listing_id) for m in matches)

@@ -161,23 +161,23 @@ def _campus_buttons(view: View) -> list[Button]:
     current = view.filters.get("campus", "")
     if current == "dukat":
         return [
-            Button("только цт", f"b:{view.token}:campus:ct", "📍 цт"),
+            Button("только цт", f"b:{view.token}:campus:ct", "🏢 цт"),
             Button("все корпуса", f"b:{view.token}:campus:all"),
         ]
     if current == "ct":
         return [
-            Button("только дукат", f"b:{view.token}:campus:dukat", "📍 дукат"),
+            Button("только дукат", f"b:{view.token}:campus:dukat", "🏢 дукат"),
             Button("все корпуса", f"b:{view.token}:campus:all"),
         ]
     if current:
         return [
-            Button("только дукат", f"b:{view.token}:campus:dukat", "📍 дукат"),
-            Button("только цт", f"b:{view.token}:campus:ct", "📍 цт"),
+            Button("только дукат", f"b:{view.token}:campus:dukat", "🏢 дукат"),
+            Button("только цт", f"b:{view.token}:campus:ct", "🏢 цт"),
             Button("все корпуса", f"b:{view.token}:campus:all"),
         ]
     return [
-        Button("только дукат", f"b:{view.token}:campus:dukat", "📍 дукат"),
-        Button("только цт", f"b:{view.token}:campus:ct", "📍 цт"),
+        Button("только дукат", f"b:{view.token}:campus:dukat", "🏢 дукат"),
+        Button("только цт", f"b:{view.token}:campus:ct", "🏢 цт"),
     ]
 
 
@@ -222,6 +222,13 @@ def _footer_buttons(view: View, *, remaining: int, seq: int) -> tuple[Button, ..
     return tuple(buttons)
 
 
+VISUAL_SMALL_ITEM_HINT = (
+    "если вещь на фото мелкая или среди других предметов, обрежь снимок так, чтобы она "
+    "занимала почти весь кадр, или отправь другой, более крупный снимок. "
+    "можно также поискать по категории."
+)
+
+
 def empty_results(
     view: View,
     *,
@@ -237,7 +244,7 @@ def empty_results(
             return Screen(
                 f"**🔎 похожих находок не нашлось · {site_label}**{notice_block}\n\n"
                 "попробуй выбрать другой корпус, показать все корпуса, отправить другое фото "
-                "или поискать по категории.",
+                f"или поискать по категории.\n{VISUAL_SMALL_ITEM_HINT}",
                 (
                     *_campus_buttons(view),
                     Button("другое фото", "l:photo"),
@@ -249,7 +256,7 @@ def empty_results(
             )
         return Screen(
             f"**🔎 похожих находок не нашлось**{notice_block}\n\n"
-            "попробуй отправить другое фото или воспользуйся поиском по категории.",
+            f"попробуй отправить другое фото или воспользуйся поиском по категории.\n{VISUAL_SMALL_ITEM_HINT}",
             (
                 Button("другое фото", "l:photo"),
                 Button("поиск по категории", "lost", "по категории"),

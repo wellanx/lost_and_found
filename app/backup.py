@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import json
 from datetime import date, datetime
 from hashlib import sha256
@@ -33,6 +34,7 @@ BACKUP_TABLES: tuple[tuple[str, str | None], ...] = (
     ("listing_photos", None),
     ("photo_embeddings", None),
     ("photo_region_embeddings", None),
+    ("photo_dense_indexes", None),
     ("photo_cleanup", None),
     ("catalog_views", None),
     ("catalog_seen_state", None),
@@ -62,6 +64,8 @@ def _encode(val: Any) -> Any:
         return {"__dt__": val.isoformat()}
     if isinstance(val, date):
         return {"__d__": val.isoformat()}
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return {"__b64__": base64.b64encode(bytes(val)).decode("ascii")}
     return val
 
 
@@ -71,6 +75,8 @@ def _decode(val: Any) -> Any:
             return datetime.fromisoformat(val["__dt__"])
         if "__d__" in val and len(val) == 1:
             return date.fromisoformat(val["__d__"])
+        if "__b64__" in val and len(val) == 1:
+            return base64.b64decode(val["__b64__"])
     return val
 
 

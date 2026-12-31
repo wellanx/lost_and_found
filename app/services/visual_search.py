@@ -8,10 +8,10 @@ import logging
 import tempfile
 import threading
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -30,6 +30,15 @@ from app.domain.search import (
 )
 from app.infrastructure.photos import S3, STORAGE_ERRORS
 from app.services.photos import FILE_ERRORS, Store
+from app.services.visual_dense import (
+    DenseQueryPhoto,
+    DenseV3Backend,
+    DenseVisualReadError,
+    DenseVisualUnavailableError,
+    OnnxDenseV3Backend,
+    index_missing_dense,
+    load_dense_catalog,
+)
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
@@ -643,7 +652,7 @@ def _pair_photo_similarity(
 
 @dataclass
 class VisualSearch:
-    embedder: Embedder
+    embedder: Embedder | None = None
     threshold: float = 0.79
     region_threshold: float = 0.81
     multi_threshold: float = 0.82
@@ -651,12 +660,43 @@ class VisualSearch:
     detector: ObjectDetector | None = None
     max_query_regions: int = 6
     max_catalog_regions: int = 2
+    backend: Literal["v2", "v3_dense"] = "v2"
+    dense_backend: DenseV3Backend | None = None
+    dense_threshold: float = 0.192588
+    dense_multi_threshold: float = 0.248143
+    dense_multi_support_threshold: float = 0.17
+    dense_multi_margin: float = 0.08
 
     @classmethod
     def configured(cls, settings: Settings) -> "VisualSearch | None":
         path_str = settings.visual_model_path.strip()
         if not path_str:
             return None
+        if settings.visual_search_backend == "v3_dense":
+            dense_path = settings.visual_dense_model_path.strip()
+            ref_path = settings.visual_dense_ref_bank_path.strip()
+            if not dense_path or not ref_path:
+                return None
+            dense = OnnxDenseV3Backend(
+                Path(dense_path),
+                Path(path_str),
+                Path(ref_path),
+                model_version=settings.visual_dense_model_version,
+                siglip_model_version=settings.visual_model_version,
+                index_version=settings.visual_dense_index_version,
+                k_cat=settings.visual_dense_k_cat,
+                k_s2=settings.visual_dense_k_s2,
+            )
+            return cls(
+                embedder=None,
+                backend="v3_dense",
+                dense_backend=dense,
+                dense_threshold=settings.visual_dense_threshold,
+                dense_multi_threshold=settings.visual_dense_multi_threshold,
+                dense_multi_support_threshold=settings.visual_dense_multi_support_threshold,
+                dense_multi_margin=settings.visual_dense_multi_margin,
+                max_results=settings.visual_search_max_results,
+            )
         det_path = settings.visual_detector_path.strip()
         detector: ObjectDetector | None = (
             OnnxDfineObjectDetector(
@@ -676,18 +716,192 @@ class VisualSearch:
             detector=detector,
             max_query_regions=settings.visual_max_query_regions,
             max_catalog_regions=settings.visual_max_catalog_regions,
+            backend="v2",
         )
 
     @property
+    def is_dense(self) -> bool:
+        return self.backend == "v3_dense" and self.dense_backend is not None
+
+    @property
     def model_version(self) -> str:
+        if self.is_dense and self.dense_backend is not None:
+            return self.dense_backend.model_version
+        if self.embedder is None:
+            return ""
         return self.embedder.model_version
 
     @property
     def detector_version(self) -> str:
         return self.detector.detector_version if self.detector is not None else ""
 
+    @property
+    def index_version(self) -> str:
+        if self.is_dense and self.dense_backend is not None:
+            return self.dense_backend.index_version
+        return ""
+
+    def prepare_dense_query(self, raw: bytes) -> DenseQueryPhoto:
+        """подготавливает снимок запроса для v3_dense строго в памяти (без записи на диск и в бд)."""
+        if self.dense_backend is None:
+            raise VisualSearchUnavailableError("v3_dense не настроен")
+        try:
+            return self.dense_backend.prepare_query_bytes(raw)
+        except DenseVisualReadError as err:
+            raise VisualImageReadError(str(err)) from None
+        except DenseVisualUnavailableError as err:
+            raise VisualSearchUnavailableError(str(err)) from None
+
+    def _dense_accepts(
+        self,
+        listing_id: int,
+        best: float,
+        scores_by_listing: dict[int, list[float]],
+        *,
+        is_multi: bool,
+    ) -> bool:
+        """правило приёма v3_dense (4.15/4.17).
+
+        один снимок — порог `dense_threshold`. 2–3 разных снимка: строгий порог
+        `dense_multi_threshold` для лучшего кадра либо подтверждение двумя ракурсами. в подтверждении
+        лучший кадр проходит обычный порог, второй ракурс — `dense_multi_support_threshold`, а отрыв
+        от лучшего другого объявления не меньше `dense_multi_margin`. строгий порог один защищал от
+        трёх шансов на случайное совпадение, но отсекал верную вещь, у которой каждый ракурс слабее его.
+        """
+        if not is_multi:
+            return best >= self.dense_threshold
+        if best >= max(self.dense_threshold, self.dense_multi_threshold):
+            return True
+        if best < self.dense_threshold:
+            return False
+        own = sorted(scores_by_listing.get(listing_id, ()), reverse=True)
+        if len(own) < 2 or own[1] < self.dense_multi_support_threshold:
+            return False
+        other = max(
+            (max(v) for lid, v in scores_by_listing.items() if lid != listing_id),
+            default=-1.0,
+        )
+        return best - other >= self.dense_multi_margin
+
+    async def search_dense_many(
+        self,
+        engine: AsyncEngine,
+        queries: Sequence[DenseQueryPhoto],
+        *,
+        caption: str = "",
+        caption_weights: CaptionWeights = DEFAULT_CAPTION_WEIGHTS,
+        check_still_active: Callable[[], Awaitable[bool]] | None = None,
+    ) -> list[VisualMatch] | None:
+        """двухэтапный поиск v3_dense (stage 1 и stage 2 в asyncio.to_thread с отменой между снимками и этапами)."""
+        if self.dense_backend is None:
+            raise VisualSearchUnavailableError("v3_dense не настроен")
+        backend = self.dense_backend
+
+        unique_queries: list[DenseQueryPhoto] = []
+        seen_digests: set[str] = set()
+        for q in queries:
+            if q.clean_digest in seen_digests:
+                continue
+            seen_digests.add(q.clean_digest)
+            unique_queries.append(q)
+        if not unique_queries:
+            return []
+
+        if check_still_active is not None and not await check_still_active():
+            return None
+
+        async with engine.connect() as conn:
+            entries = await load_dense_catalog(conn, backend)
+        if not entries:
+            return []
+
+        items_by_id: dict[int, Item] = {}
+        for ent in entries:
+            items_by_id.setdefault(ent.listing_id, ent.item)
+
+        is_multi = len(unique_queries) > 1
+        # оценки всех предложенных объявлений: по каждому снимку берём лучший кадр объявления
+        scores_by_listing: dict[int, list[float]] = {}
+        best_by_listing: dict[int, tuple[float, int]] = {}
+
+        for q in unique_queries:
+            if check_still_active is not None and not await check_still_active():
+                return None
+            try:
+                proposals = await asyncio.to_thread(backend.stage1_propose, q, entries)
+            except DenseVisualUnavailableError as err:
+                raise VisualSearchUnavailableError(str(err)) from None
+            if not proposals:
+                continue
+            if check_still_active is not None and not await check_still_active():
+                return None
+            try:
+                scored = await asyncio.to_thread(backend.stage2_verify, q, proposals, entries)
+            except DenseVisualReadError as err:
+                raise VisualImageReadError(str(err)) from None
+            except DenseVisualUnavailableError as err:
+                raise VisualSearchUnavailableError(str(err)) from None
+
+            best_in_photo: dict[int, float] = {}
+            for lid, pos, score_val in scored:
+                best_in_photo[lid] = max(best_in_photo.get(lid, score_val), float(score_val))
+                cur = best_by_listing.get(lid)
+                if cur is None or score_val > cur[0] or (score_val == cur[0] and pos < cur[1]):
+                    best_by_listing[lid] = (float(score_val), int(pos))
+            for lid, val in best_in_photo.items():
+                scores_by_listing.setdefault(lid, []).append(val)
+
+        best_by_listing = {
+            lid: pair
+            for lid, pair in best_by_listing.items()
+            if self._dense_accepts(lid, pair[0], scores_by_listing, is_multi=is_multi)
+        }
+        if not best_by_listing:
+            return []
+
+        query_signals = extract_caption_signals(caption) if caption.strip() else None
+        ranked: list[VisualMatch] = []
+        for lid, (sc, pos) in best_by_listing.items():
+            bonus = (
+                caption_match_bonus(
+                    query_signals, extract_item_signals(items_by_id[lid]), caption_weights
+                )
+                if query_signals and not query_signals.is_empty
+                else 0.0
+            )
+            ranked.append(VisualMatch(lid, sc, pos, bonus))
+
+        ranked.sort(key=lambda m: (-(m.score + m.caption_bonus), -m.score, -m.listing_id))
+        return ranked[: self.max_results]
+
+    async def index_missing(
+        self,
+        engine: AsyncEngine,
+        store: Store,
+        *,
+        limit: int = 20,
+    ) -> int:
+        """индексирует неиндексированные активные фото каталога для активного бэкенда (v2 или v3_dense)."""
+        if self.is_dense and self.dense_backend is not None:
+            try:
+                return await index_missing_dense(engine, store, self.dense_backend, limit=limit)
+            except DenseVisualUnavailableError as err:
+                raise VisualSearchUnavailableError(str(err)) from None
+        if self.embedder is None:
+            return 0
+        return await index_missing_embeddings(
+            engine,
+            store,
+            self.embedder,
+            limit=limit,
+            detector=self.detector,
+            max_catalog_regions=self.max_catalog_regions,
+        )
+
     def embed_query_bytes(self, raw: bytes) -> list[float]:
         """проверяет файл, очищает exif, считает вектор полного кадра во временном файле и сразу удаляет его."""
+        if self.embedder is None:
+            raise VisualSearchUnavailableError("эмбеддер v2 не настроен")
         try:
             photo = prepare(raw)
         except (*FILE_ERRORS, ValueError) as err:
@@ -696,6 +910,8 @@ class VisualSearch:
 
     def embed_query_photo(self, raw: bytes) -> QueryPhotoVectors:
         """считает вектор полного кадра и (если настроен детектор) векторы выделенных областей без сохранения кропов."""
+        if self.embedder is None:
+            raise VisualSearchUnavailableError("эмбеддер v2 не настроен")
         try:
             photo = prepare(raw)
         except (*FILE_ERRORS, ValueError) as err:
@@ -1265,7 +1481,7 @@ async def _backfill_cli(batch: int) -> None:
     settings = Settings()
     visual = VisualSearch.configured(settings)
     if visual is None:
-        raise SystemExit("VISUAL_MODEL_PATH не задан")
+        raise SystemExit("визуальный поиск не настроен (проверь VISUAL_MODEL_PATH и пути бэкенда)")
     if not settings.s3_endpoint:
         raise SystemExit("S3_ENDPOINT не задан")
     engine = create_async_engine(settings.database(), pool_pre_ping=True, hide_parameters=True)
@@ -1273,20 +1489,13 @@ async def _backfill_cli(batch: int) -> None:
     total = 0
     try:
         while True:
-            n = await index_missing_embeddings(
-                engine,
-                store,
-                visual.embedder,
-                limit=batch,
-                detector=visual.detector,
-                max_catalog_regions=visual.max_catalog_regions,
-            )
+            n = await visual.index_missing(engine, store, limit=batch)
             total += n
             if n == 0:
                 break
         print(
-            f"indexed={total} model_version={visual.model_version} "
-            f"detector_version={visual.detector_version or 'none'}"
+            f"indexed={total} backend={visual.backend} model_version={visual.model_version} "
+            f"index_version={visual.index_version or visual.detector_version or 'none'}"
         )
     finally:
         await engine.dispose()

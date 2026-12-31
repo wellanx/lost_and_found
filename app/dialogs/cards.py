@@ -99,7 +99,7 @@ def compact_description(item: Item, *, today: date | None = None) -> str:
     lines: list[str] = []
     if location := _location_text(item, data, safe=bool(safe)):
         prefix = "потеряли · " if item.kind == "lost" else ""
-        lines.append(f"📍 {prefix}{location}")
+        lines.append(f"🏢 {prefix}{location}")
     lines.append("📅 " + format_event_date(item.found_on, kind=item.kind, today=today))
     if item.kind == "found" and item.storage:
         lines.append("📦 " + storage_summary(item))

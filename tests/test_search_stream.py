@@ -451,7 +451,7 @@ async def test_time_adapter_stream_buttons_webhook_and_text_fallback(
         assert "напиши №" in msg and "\n1. " not in msg
         assert card_post.get("file_ids") == ["file-1"]
     assert "\n1. " in str(posted_text[-1]["message"])
-    # цифровой ответ «3» выбирает 3-ю кнопку подвала («🔔 подписаться», после «📍 дукат» и «📍 цт»)
+    # цифровой ответ «3» выбирает 3-ю кнопку подвала («🔔 подписаться», после «🏢 дукат» и «🏢 цт»)
     after_three = await text_user.send("3")
     assert "подписка включена" in after_three.text
 
@@ -903,7 +903,7 @@ async def test_compact_9_today_2_yesterday_split_day_and_continuation(
             assert [c.listing_id for c in b1_cards] == [*reversed(today_ids), yest_ids[1]]
             for card_msg in b1_cards:
                 assert f"· №{card_msg.listing_id}" in card_msg.text
-                assert "📍 дукат," in card_msg.text
+                assert "🏢 дукат," in card_msg.text
                 assert "📅 " in card_msg.text
                 assert "📦 у нашедшего" in card_msg.text
                 assert "категория ·" not in card_msg.text
@@ -1222,7 +1222,7 @@ def test_compact_card_formatting_variants_privacy_and_full_view_preserved() -> N
     c_found = card(found_item, 2, include_home=False, in_place=True, today=today)
     assert c_found.text.splitlines() == [
         "🟢 **чёрный термос** · №124",
-        "📍 дукат, B528",
+        "🏢 дукат, B528",
         "📅 29 декабря, сегодня",
         "📦 у нашедшего",
     ]
@@ -1246,7 +1246,7 @@ def test_compact_card_formatting_variants_privacy_and_full_view_preserved() -> N
     c_desk = card(desk_item, 2, include_home=False, in_place=True, today=today)
     assert c_desk.text.splitlines() == [
         "🟢 **синий термос с ручкой** · №123",
-        "📍 дукат, холл",
+        "🏢 дукат, холл",
         "📅 29 декабря, сегодня",
         "📦 передано охране",
         "решение о выдаче принимает сотрудник.",
@@ -1269,7 +1269,7 @@ def test_compact_card_formatting_variants_privacy_and_full_view_preserved() -> N
     c_own = card(own_item, 1, include_home=False, in_place=True, today=today)
     assert c_own.text.splitlines() == [
         "🟢 **белая термокружка** · №122",
-        "📍 дукат, B305",
+        "🏢 дукат, B305",
         "📅 28 декабря, вчера",
         "📦 у нашедшего",
     ]
@@ -1293,13 +1293,13 @@ def test_compact_card_formatting_variants_privacy_and_full_view_preserved() -> N
     c_lost = card(lost_item, 2, include_home=False, in_place=True, today=today)
     assert c_lost.text.splitlines() == [
         "🔴 **ищут · серый рюкзак** · №121",
-        "📍 потеряли · дукат, холл",
+        "🏢 потеряли · дукат, холл",
         "📅 дата потери неизвестна",
     ]
     assert c_lost.photo_ref is None
     assert [b.caption for b in c_lost.buttons] == ["я нашёл это"]
 
-    # 5) длинное описание не обрезается; пустое/шаблонное название берёт безопасное название категории; без места пропускает 📍
+    # 5) длинное описание не обрезается; пустое/шаблонное название берёт безопасное название категории; без места пропускает 🏢
     long_title = "чёрный термос с белой наклейкой кота на дне и помятой металлической крышкой"
     long_item = replace(found_item, title=long_title)
     assert long_title in card(long_item, 2, in_place=True, today=today).text
@@ -1338,7 +1338,7 @@ def test_compact_card_formatting_variants_privacy_and_full_view_preserved() -> N
     )
     c_doc = card(doc_item, 2, include_home=False, in_place=True, today=today)
     assert c_doc.photo_ref is None and c_doc.strip_photo is True
-    assert "пропуск цу" in c_doc.text and "📍 дукат" in c_doc.text
+    assert "пропуск цу" in c_doc.text and "🏢 дукат" in c_doc.text
     assert "987654" not in c_doc.text and "B528" not in c_doc.text and "иванов" not in c_doc.text
     assert not any("фото" in b.caption for b in c_doc.buttons)
 
@@ -1690,13 +1690,13 @@ async def test_411_campus_filter_14_items_storage_move_empty_reset_and_idempoten
             assert all_14.stream is not None
             assert "найдено 14 находок · показаны 1–10" in all_14.messages[0].text
             assert dukat_outside not in all_14.stream.card_ids
-            # кнопки [📍 дукат] [📍 цт] стоят одной строкой в telegram сразу после «показать ещё 4»
+            # кнопки [🏢 дукат] [🏢 цт] стоят одной строкой в telegram сразу после «показать ещё 4»
             rows = keyboard(all_14.messages[-1]).inline_keyboard
             assert [b.text for b in rows[0]] == ["показать ещё 4"]
-            assert [b.text for b in rows[1]] == ["📍 дукат", "📍 цт"]
+            assert [b.text for b in rows[1]] == ["🏢 дукат", "🏢 цт"]
 
-            # 1) нажали «📍 дукат» -> ровно 6 находок, включая dukat_outside и moved_id (хранится в цт!)
-            dukat_action = key(all_14, "📍 дукат")
+            # 1) нажали «🏢 дукат» -> ровно 6 находок, включая dukat_outside и moved_id (хранится в цт!)
+            dukat_action = key(all_14, "🏢 дукат")
             only_dukat = await user.send(action=dukat_action)
             assert only_dukat.stream is not None
             assert set(only_dukat.stream.card_ids) == set(dukat_ids)
@@ -1707,24 +1707,24 @@ async def test_411_campus_filter_14_items_storage_move_empty_reset_and_idempoten
             assert "дукат" in only_dukat.messages[0].text
             assert not any(b.caption.startswith("показать ещё") for b in only_dukat.buttons)
             dukat_rows = keyboard(only_dukat.messages[-1]).inline_keyboard
-            assert [b.text for b in dukat_rows[0]] == ["📍 цт", "все корпуса"]
+            assert [b.text for b in dukat_rows[0]] == ["🏢 цт", "все корпуса"]
             assert any(b.caption == "🔔 подписаться" for b in only_dukat.buttons)
             assert any(b.caption == "выложить ищу" for b in only_dukat.buttons)
 
-            # повторное нажатие той же старой кнопки «📍 дукат» не присылает вторую копию выдачи
+            # повторное нажатие той же старой кнопки «🏢 дукат» не присылает вторую копию выдачи
             dup_dukat = await user.send(action=dukat_action)
             assert not dup_dukat.messages and dup_dukat.new_message is True
             assert "уже применён" in dup_dukat.text
 
-            # 2) нажали «📍 цт» -> заменяет дукат на цт: ровно 5 находок (moved_id туда не попал!)
-            only_ct = await user.send(action=key(only_dukat, "📍 цт"))
+            # 2) нажали «🏢 цт» -> заменяет дукат на цт: ровно 5 находок (moved_id туда не попал!)
+            only_ct = await user.send(action=key(only_dukat, "🏢 цт"))
             assert only_ct.stream is not None
             assert set(only_ct.stream.card_ids) == set(ct_ids)
             assert moved_id not in only_ct.stream.card_ids
             assert "найдено 5 находок" in only_ct.messages[0].text
             assert "цт" in only_ct.messages[0].text
             ct_rows = keyboard(only_ct.messages[-1]).inline_keyboard
-            assert [b.text for b in ct_rows[0]] == ["📍 дукат", "все корпуса"]
+            assert [b.text for b in ct_rows[0]] == ["🏢 дукат", "все корпуса"]
 
             # 3) нажали «все корпуса» -> снова все 14 (10 + показать ещё 4), включая отель и неизвестные
             back_all = await user.send(action=key(only_ct, "все корпуса"))
@@ -1748,17 +1748,17 @@ async def test_411_campus_filter_14_items_storage_move_empty_reset_and_idempoten
                 {"id": multi_lost},
             )
             cat_all = await user.send("все потеряшки")
-            cat_dukat = await user.send(action=key(cat_all, "📍 дукат"))
+            cat_dukat = await user.send(action=key(cat_all, "🏢 дукат"))
             assert cat_dukat.stream is not None
             assert "все потеряшки · дукат · 7 объявлений" in cat_dukat.messages[0].text
             assert multi_lost in cat_dukat.stream.card_ids
-            cat_ct = await user.send(action=key(cat_dukat, "📍 цт"))
+            cat_ct = await user.send(action=key(cat_dukat, "🏢 цт"))
             assert cat_ct.stream is not None
             assert "все потеряшки · цт · 6 объявлений" in cat_ct.messages[0].text
             assert multi_lost in cat_ct.stream.card_ids
             assert any(b.caption == "🔎 поиск" for b in cat_ct.buttons)
 
-            # 5) пустой результат после выбора корпуса -> новый экран с «📍 дукат» и «все корпуса» -> сброс
+            # 5) пустой результат после выбора корпуса -> новый экран с «🏢 дукат» и «все корпуса» -> сброс
             await conn.execute(
                 text("UPDATE listings SET status='archived' WHERE id=ANY(:ids)"),
                 {"ids": [*ct_ids, multi_lost]},
@@ -1766,10 +1766,10 @@ async def test_411_campus_filter_14_items_storage_move_empty_reset_and_idempoten
             s1 = await user.send("ищу")
             s2 = await user.send(action=key(s1, "🎧 техника"))
             start_no_ct = await user.send(action=key(s2, "за 3 дня"))
-            empty_ct = await user.send(action=key(start_no_ct, "📍 цт"))
+            empty_ct = await user.send(action=key(start_no_ct, "🏢 цт"))
             assert not empty_ct.messages and empty_ct.new_message is True
             assert "пока похожих находок нет" in empty_ct.text
-            assert any(b.caption == "📍 дукат" for b in empty_ct.buttons)
+            assert any(b.caption == "🏢 дукат" for b in empty_ct.buttons)
             if target == "telegram":
                 bot_check = AsyncMock()
                 await telegram.reply(

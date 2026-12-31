@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     metrics_token: SecretStr = SecretStr("")
     time_feed_channel: str = ""
     telegram_feed_channel: str = ""
+    visual_search_backend: Literal["v2", "v3_dense"] = "v2"
     visual_model_path: str = ""
     visual_model_version: str = "siglip2-base-v1"
     visual_search_threshold: float = 0.79
@@ -48,6 +49,16 @@ class Settings(BaseSettings):
     visual_detector_threshold: float = 0.22
     visual_max_query_regions: int = 6
     visual_max_catalog_regions: int = 2
+    visual_dense_model_path: str = ""
+    visual_dense_model_version: str = "dinov2-vits14-reg-392-v1"
+    visual_dense_index_version: str = "v3-dense-int8-k128-v1"
+    visual_dense_ref_bank_path: str = ""
+    visual_dense_threshold: float = 0.192588
+    visual_dense_multi_threshold: float = 0.248143
+    visual_dense_multi_support_threshold: float = 0.17
+    visual_dense_multi_margin: float = 0.08
+    visual_dense_k_cat: int = 128
+    visual_dense_k_s2: int = 8
 
     def database(self, *, testing: bool = False) -> str:
         value = (self.test_database_url if testing else self.database_url).get_secret_value()

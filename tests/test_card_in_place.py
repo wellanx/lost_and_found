@@ -1118,7 +1118,7 @@ async def test_in_place_first_card_and_first_after_divider_restore_compact_card(
                 top_text = chat.messages[first_card_id].text
                 assert (
                     f"<b>термос самый верхний</b> · №{top_lid}" in top_text
-                    and "📍 дукат, B528" in top_text
+                    and "🏢 дукат, B528" in top_text
                     and "📅 " in top_text
                     and "📦 у нашедшего" in top_text
                     and "категория ·" not in top_text
@@ -1143,7 +1143,7 @@ async def test_in_place_first_card_and_first_after_divider_restore_compact_card(
                 after_text = chat.messages[after_div_card_id].text
                 assert (
                     f"<b>термос после разделителя</b> · №{yest_first}" in after_text
-                    and "📍 дукат, B305" in after_text
+                    and "🏢 дукат, B305" in after_text
                     and "вчера" in after_text
                     and "📦 у нашедшего" in after_text
                     and "категория ·" not in after_text
@@ -1156,7 +1156,7 @@ async def test_in_place_first_card_and_first_after_divider_restore_compact_card(
                 updated_text = chat.messages[after_div_card_id].text
                 assert (
                     "место хранения обновлено" in updated_text
-                    and "📍 дукат, B305" in updated_text
+                    and "🏢 дукат, B305" in updated_text
                     and "📦 передано охране" in updated_text
                     and "решение о выдаче принимает сотрудник." in updated_text
                     and "категория ·" not in updated_text
@@ -1256,7 +1256,7 @@ async def test_in_place_first_card_and_first_after_divider_restore_compact_card(
                     assert len(server.order) == base_posts
                     assert (
                         f"**термос самый верхний** · №{top_lid}" in server.posts[first_pid].message
-                        and "📍 дукат, B528" in server.posts[first_pid].message
+                        and "🏢 дукат, B528" in server.posts[first_pid].message
                         and "📦 у нашедшего" in server.posts[first_pid].message
                         and "категория ·" not in server.posts[first_pid].message
                     )
@@ -1280,7 +1280,7 @@ async def test_in_place_first_card_and_first_after_divider_restore_compact_card(
                     assert len(server.order) == base_posts
                     assert (
                         "место хранения обновлено" in server.posts[after_div_pid].message
-                        and "📍 дукат, B305" in server.posts[after_div_pid].message
+                        and "🏢 дукат, B305" in server.posts[after_div_pid].message
                         and "📦 передано охране" in server.posts[after_div_pid].message
                         and "решение о выдаче принимает сотрудник."
                         in server.posts[after_div_pid].message
@@ -1374,7 +1374,7 @@ async def test_414_two_visual_searches_keep_distinct_covers_in_place(
                 assert chat.messages[card2_mid].image == prepare(imgs["green"]).full
 
                 # смена корпуса ЦТ сохраняет кадр 2
-                await chat.click(footer2_mid, "📍 цт")
+                await chat.click(footer2_mid, "🏢 цт")
                 ct_card_mid = chat.order[-2]
                 assert chat.messages[ct_card_mid].image == prepare(imgs["green"]).full
 
@@ -1465,7 +1465,7 @@ async def test_414_two_visual_searches_keep_distinct_covers_in_place(
                     )
 
                     # смена корпуса ЦТ сохраняет кадр 2
-                    await click_t(footer2_pid, "📍 цт")
+                    await click_t(footer2_pid, "🏢 цт")
                     for _ in range(50):
                         if len(server.order) >= base_p + 3:
                             break

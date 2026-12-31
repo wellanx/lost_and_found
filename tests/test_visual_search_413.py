@@ -569,6 +569,7 @@ async def test_413_doc_block_errors_no_matches_versioning_and_worker_indexing(
             no_match = await _send(db, platform, actor, chat, photos, vis_v1, files=("red",))
             assert no_match is not None and not no_match.messages
             assert "похожих находок не нашлось" in no_match.text
+            assert "обрежь снимок так, чтобы она занимала почти весь кадр" in no_match.text
             assert [b.action for b in no_match.buttons] == ["l:photo", "lost", "home"]
 
             # 4) ошибка чтения файла (битые байты и unsupported) != «похожих находок не нашлось»
@@ -2493,3 +2494,584 @@ def test_417_small_object_region_selection_and_square_pad() -> None:
     padded = _square_pad_crop(tall)
     assert padded.size == (160, 160)
     assert padded.getpixel((0, 80)) == (200, 180, 160)
+
+
+class _FakeDenseBackend:
+    """детерминированный тестовый бэкенд v3_dense по цвету для проверки контрактов 4.25 без весов."""
+
+    def __init__(
+        self,
+        *,
+        model_version: str = "fake-dense-v1",
+        siglip_model_version: str = "fake-siglip-v1",
+        index_version: str = "v3-dense-test-v1",
+        fail_prepare: bool = False,
+        fail_stage2: bool = False,
+        stage1_hook: object | None = None,
+    ) -> None:
+        self._model_version = model_version
+        self._siglip_version = siglip_model_version
+        self._index_version = index_version
+        self.fail_prepare = fail_prepare
+        self.fail_stage2 = fail_stage2
+        self._stage1_hook = stage1_hook
+        self.prepare_calls = 0
+        self.stage1_calls = 0
+        self.stage2_calls = 0
+
+    @property
+    def model_version(self) -> str:
+        return self._model_version
+
+    @property
+    def siglip_model_version(self) -> str:
+        return self._siglip_version
+
+    @property
+    def index_version(self) -> str:
+        return self._index_version
+
+    @property
+    def k_cat(self) -> int:
+        return 4
+
+    @property
+    def k_s2(self) -> int:
+        return 8
+
+    @staticmethod
+    def _rgb_unit(raw_jpeg: bytes) -> object:
+        import io as _io
+
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(_io.BytesIO(raw_jpeg)) as img:
+            arr = np.asarray(img.convert("RGB").resize((8, 8)), dtype=np.float32)
+        vec = np.array(
+            [
+                float(arr[:, :, 0].mean()) / 255.0 + 0.01,
+                float(arr[:, :, 1].mean()) / 255.0 + 0.01,
+                float(arr[:, :, 2].mean()) / 255.0 + 0.01,
+            ],
+            dtype=np.float32,
+        )
+        vec /= float(np.linalg.norm(vec))
+        return vec
+
+    def index_clean_jpeg(self, clean_jpeg: bytes) -> object:
+        import numpy as np
+
+        from app.services.visual_dense import DenseCatalogRecord
+
+        v = self._rgb_unit(clean_jpeg)
+        assert isinstance(v, np.ndarray)
+        p_f = np.tile(v[None, :], (4, 1))
+        sc = np.max(np.abs(p_f), axis=1, keepdims=True).clip(min=1e-8) / 127.0
+        p_i8 = np.round(p_f / sc).clip(-127, 127).astype(np.int8)
+        return DenseCatalogRecord(
+            patch_count=4,
+            patch_dim=3,
+            patches_i8=p_i8.tobytes(),
+            scales_f16=sc.squeeze(1).astype(np.float16).tobytes(),
+            hub_f16=np.zeros((4,), dtype=np.float16).tobytes(),
+            weights_f16=np.full((4,), 0.25, dtype=np.float16).tobytes(),
+            sig_full=v.astype(np.float32).tobytes(),
+            sig_full_hub=0.0,
+            sig_fg=v.astype(np.float32).tobytes(),
+            sig_fg_hub=0.0,
+        )
+
+    def prepare_query_bytes(self, raw: bytes) -> object:
+        import io as _io
+        from hashlib import sha256
+
+        import numpy as np
+        from PIL import Image
+
+        from app.domain.photos import prepare
+        from app.services.photos import FILE_ERRORS
+        from app.services.visual_dense import (
+            DenseQueryPhoto,
+            DenseVisualReadError,
+            DenseVisualUnavailableError,
+        )
+
+        self.prepare_calls += 1
+        if self.fail_prepare:
+            raise DenseVisualUnavailableError("dense offline")
+        try:
+            photo = prepare(raw)
+            with Image.open(_io.BytesIO(photo.full)) as img:
+                w, h = img.size
+        except (*FILE_ERRORS, OSError, ValueError) as err:
+            raise DenseVisualReadError(type(err).__name__) from None
+        v = self._rgb_unit(photo.full)
+        assert isinstance(v, np.ndarray)
+        return DenseQueryPhoto(
+            clean_digest=sha256(photo.full).hexdigest(),
+            clean_jpeg=photo.full,
+            width=w,
+            height=h,
+            patches=np.tile(v[None, :], (4, 1)).astype(np.float32),
+            patch_hub=np.zeros((4,), dtype=np.float32),
+        )
+
+    def stage1_propose(self, query: object, entries: object) -> list[object]:
+        from app.services.visual_dense import DenseStage1Proposal
+
+        self.stage1_calls += 1
+        if callable(self._stage1_hook):
+            self._stage1_hook()
+        return [
+            DenseStage1Proposal(entry_idx=i, s1_score=1.0, query_box=(0, 0, 16, 16))
+            for i in range(len(entries))  # type: ignore[arg-type]
+        ]
+
+    def stage2_verify(
+        self, query: object, proposals: object, entries: object
+    ) -> list[tuple[int, int, float]]:
+        import numpy as np
+
+        from app.services.visual_dense import DenseVisualUnavailableError
+
+        self.stage2_calls += 1
+        if self.fail_stage2:
+            raise DenseVisualUnavailableError("stage2 failed")
+        qv = self._rgb_unit(query.clean_jpeg)  # type: ignore[attr-defined]
+        assert isinstance(qv, np.ndarray)
+        out: list[tuple[int, int, float]] = []
+        for prop in proposals:  # type: ignore[attr-defined]
+            ent = entries[prop.entry_idx]  # type: ignore[index]
+            sc = float(np.dot(qv, ent.sig_full)) - 0.5 * ent.sig_full_hub
+            out.append((int(ent.listing_id), int(ent.photo_position), sc))
+        return out
+
+
+def test_425_v3_dense_backend_flag_lazy_loading_and_rollback(tmp_path: Path) -> None:
+    """4.25: флаг VISUAL_SEARCH_BACKEND разделяет v2 и v3_dense, не грузит лишние сессии onnx и позволяет откат."""
+    from app.services.visual_dense import OnnxDenseV3Backend
+    from app.services.visual_search import OnnxDfineObjectDetector
+
+    sig_p = tmp_path / "sig.onnx"
+    det_p = tmp_path / "det.onnx"
+    dino_p = tmp_path / "dino.onnx"
+    ref_p = tmp_path / "ref.npz"
+    for p in (sig_p, det_p, dino_p, ref_p):
+        p.write_bytes(b"placeholder")
+
+    # 1) v3_dense не инициализирует dfine-детектор и не грузит onnx до первого вызова
+    s_v3 = Settings(
+        visual_search_backend="v3_dense",
+        visual_model_path=str(sig_p),
+        visual_detector_path=str(det_p),
+        visual_dense_model_path=str(dino_p),
+        visual_dense_ref_bank_path=str(ref_p),
+    )
+    vis_v3 = VisualSearch.configured(s_v3)
+    assert vis_v3 is not None
+    assert vis_v3.is_dense
+    assert vis_v3.detector is None
+    assert vis_v3.embedder is None
+    assert isinstance(vis_v3.dense_backend, OnnxDenseV3Backend)
+    assert not vis_v3.dense_backend.is_loaded
+
+    # 2) переключение обратно на v2 не инициализирует dinov2 и восстанавливает dfine-s-obj365-v2
+    s_v2 = Settings(
+        visual_search_backend="v2",
+        visual_model_path=str(sig_p),
+        visual_detector_path=str(det_p),
+        visual_dense_model_path=str(dino_p),
+        visual_dense_ref_bank_path=str(ref_p),
+    )
+    vis_v2 = VisualSearch.configured(s_v2)
+    assert vis_v2 is not None
+    assert not vis_v2.is_dense
+    assert vis_v2.dense_backend is None
+    assert isinstance(vis_v2.detector, OnnxDfineObjectDetector)
+
+
+async def test_425_v3_dense_versioning_cascade_and_idempotency(engine: AsyncEngine) -> None:
+    """4.25: версионирование photo_dense_indexes, ON DELETE CASCADE, исключение документов и идемпотентность worker."""
+    from app.services.visual_dense import load_dense_catalog
+
+    raw_imgs = {"red": picture("red"), "blue": picture("blue")}
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+    backend_v1 = _FakeDenseBackend(model_version="dense-v1", index_version="idx-v1")
+    visual_v1 = VisualSearch(
+        backend="v3_dense",
+        dense_backend=backend_v1,  # type: ignore[arg-type]
+        dense_threshold=0.95,
+        dense_multi_threshold=0.98,
+    )
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            actor = uuid4().hex
+
+            red_id = await _publish_found_with_photos(
+                db, "telegram", actor, "c1", photos, "красный термос в цт", ("red",)
+            )
+            doc_id = await _publish_found_with_photos(
+                db, "telegram", actor, "c1", photos, "пропуск студента в цт", ("blue",)
+            )
+
+            # 1) индексируется только разрешённая находка (документ пропускается), повтор идемпотентен!
+            n1 = await visual_v1.index_missing(db, store, limit=50)
+            assert n1 == 1
+            n2 = await visual_v1.index_missing(db, store, limit=50)
+            assert n2 == 0
+
+            red_key = await conn.scalar(
+                text("SELECT object_key FROM listing_photos WHERE listing_id=:lid"),
+                {"lid": red_id},
+            )
+            assert red_key is not None
+            doc_rows = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM photo_dense_indexes pdi "
+                    "JOIN listing_photos lp ON lp.object_key=pdi.object_key "
+                    "WHERE lp.listing_id=:lid"
+                ),
+                {"lid": doc_id},
+            )
+            assert doc_rows == 0
+
+            # 2) несовместимая версия index_version / model_version не смешивается при поиске и переиндексируется
+            backend_v2 = _FakeDenseBackend(model_version="dense-v1", index_version="idx-v2")
+            assert await load_dense_catalog(conn, backend_v2) == []  # type: ignore[arg-type]
+            visual_v2 = VisualSearch(
+                backend="v3_dense",
+                dense_backend=backend_v2,  # type: ignore[arg-type]
+            )
+            assert await visual_v2.index_missing(db, store, limit=50) == 1
+            assert len(await load_dense_catalog(conn, backend_v2)) == 1  # type: ignore[arg-type]
+
+            # 3) ON DELETE CASCADE от listing_photos удаляет строку из photo_dense_indexes
+            await conn.execute(
+                text("DELETE FROM listing_photos WHERE object_key=:k"), {"k": red_key}
+            )
+            left = await conn.scalar(
+                text("SELECT count(*) FROM photo_dense_indexes WHERE object_key=:k"),
+                {"k": red_key},
+            )
+            assert left == 0
+        finally:
+            await tx.rollback()
+
+
+@pytest.mark.parametrize(("source", "target"), DIRECTIONS)
+async def test_425_v3_dense_contracts_repeats_frame2_caption_docs_errors_and_privacy(
+    engine: AsyncEngine, source: Platform, target: Platform
+) -> None:
+    """4.25: v3_dense сохраняет все контракты 3.6/4.14/4.15/4.16, повторы, разделение ошибок и приватность."""
+    raw_imgs = {
+        "red": picture("red"),
+        "orange": picture("#f07814"),
+        "blue": picture("blue"),
+        "green": picture("green"),
+        "corrupt": b"not-a-valid-image",
+    }
+    fetch_calls: list[str] = []
+
+    async def tracked_fetch(ref: str) -> bytes:
+        fetch_calls.append(ref)
+        return raw_imgs[ref]
+
+    store = MemoryStore()
+    photos = Photos(store, tracked_fetch)
+    # 1 фото проходит от 0.88 (orange vs red ~0.896), 2-3 разных фото — от 0.95 (только точный red/green=1.0)
+    backend = _FakeDenseBackend()
+    visual = VisualSearch(
+        backend="v3_dense",
+        dense_backend=backend,  # type: ignore[arg-type]
+        dense_threshold=0.88,
+        dense_multi_threshold=0.95,
+    )
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+            seeker = uuid4().hex
+
+            # альбом с 2 кадрами (кадр 1 зелёный, кадр 2 красный — проверка 4.14!)
+            album_id = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "красный термос в цт", ("green", "red")
+            )
+            # похожая карточка того же цвета, но без слова «термос» — проверка 4.16 переранжирования!
+            other_red = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "красная папка в дукате", ("red",)
+            )
+            blue_id = await _publish_found_with_photos(
+                db, source, author, "c-a", photos, "синий термос в цт", ("blue",)
+            )
+
+            # worker-цикл индексирует все 4 фото в photo_dense_indexes
+            from app.workers.main import run_once
+
+            cycle = await run_once(
+                db,
+                AsyncMock(),
+                Settings(),
+                run_maint=False,
+                photo_store=store,
+                visual=visual,
+            )
+            assert cycle.embeddings_indexed == 4
+
+            s3_before = set(store.objects)
+            drafts_before = await conn.scalar(text("SELECT count(*) FROM drafts"))
+            listings_before = await conn.scalar(text("SELECT count(*) FROM listings"))
+            dense_before = await conn.scalar(text("SELECT count(*) FROM photo_dense_indexes"))
+
+            # 1) одиночное фото + подпись: переранжирует прошедших (album_id выше other_red), синий НЕ вытягивается, кадр 2!
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            cap_res = await _send(
+                db, target, seeker, "c-s", photos, visual, "термос", files=("red",)
+            )
+            assert cap_res is not None and cap_res.stream is not None
+            assert list(cap_res.stream.card_ids) == [album_id, other_red]
+            assert blue_id not in cap_res.stream.card_ids
+            assert any(b.action.endswith(":i2") for m in cap_res.messages for b in m.buttons)
+
+            # 2) 3 повтора одного кадра идут по порогу 1 фото (0.88 -> orange проходит!), а 2 разных фото — по multi (0.95 -> orange отсекается)
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            rep3 = await _send(
+                db, target, seeker, "c-s", photos, visual, files=("orange", "orange", "orange")
+            )
+            assert rep3 is not None and rep3.stream is not None
+            assert album_id in rep3.stream.card_ids
+
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            diff2 = await _send(
+                db, target, seeker, "c-s", photos, visual, files=("orange", "green")
+            )
+            assert diff2 is not None and diff2.stream is not None
+            assert album_id in diff2.stream.card_ids  # по зелёному кадру 1 (score=1.0 >= 0.99)
+            assert other_red not in diff2.stream.card_ids  # orange ~0.916 < 0.99
+
+            # 3) защита документов (3.6): подпись «пропуск» блокирует ДО скачивания и модели
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            f_before, p_before = len(fetch_calls), backend.prepare_calls
+            doc_res = await _send(
+                db, target, seeker, "c-s", photos, visual, "пропуск цу", files=("red",)
+            )
+            assert doc_res is not None and "документы, пропуска и карты не ищем" in doc_res.text
+            assert len(fetch_calls) == f_before and backend.prepare_calls == p_before
+
+            # 4) разделение ошибок: битый файл -> ошибка чтения; сбой stage 2 -> недоступность модели
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            bad_res = await _send(db, target, seeker, "c-s", photos, visual, files=("corrupt",))
+            assert bad_res is not None and "не удалось прочитать" in bad_res.text
+
+            backend.fail_stage2 = True
+            await _send(db, target, seeker, "c-s", photos, visual, action="l:photo")
+            unavail_res = await _send(db, target, seeker, "c-s", photos, visual, files=("red",))
+            assert unavail_res is not None and "временно недоступен" in unavail_res.text
+            backend.fail_stage2 = False
+
+            # 5) приватность: поисковые фото и патчи не попали ни в бд, ни в s3
+            assert set(store.objects) == s3_before
+            assert await conn.scalar(text("SELECT count(*) FROM drafts")) == drafts_before
+            assert await conn.scalar(text("SELECT count(*) FROM listings")) == listings_before
+            assert (
+                await conn.scalar(text("SELECT count(*) FROM photo_dense_indexes")) == dense_before
+            )
+        finally:
+            await tx.rollback()
+
+
+async def test_425_v3_dense_cancellation_between_stage1_and_stage2(engine: AsyncEngine) -> None:
+    """4.25: отмена «меню» между stage 1 и stage 2 не запускает stage 2 и не отправляет устаревшую выдачу."""
+    import threading
+
+    raw_imgs = {"red": picture("red")}
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+
+    entered_s1 = threading.Event()
+    release_s1 = threading.Event()
+
+    def _s1_hook() -> None:
+        entered_s1.set()
+        release_s1.wait(timeout=5.0)
+
+    backend = _FakeDenseBackend(stage1_hook=_s1_hook)
+    visual = VisualSearch(
+        backend="v3_dense",
+        dense_backend=backend,  # type: ignore[arg-type]
+        dense_threshold=0.90,
+        dense_multi_threshold=0.95,
+    )
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+            seeker = uuid4().hex
+
+            await _publish_found_with_photos(
+                db, "telegram", author, "c-a", photos, "красная кружка в цт", ("red",)
+            )
+            assert await visual.index_missing(db, store, limit=10) == 1
+
+            await _send(db, "telegram", seeker, "c-s", photos, visual, action="l:photo")
+            in_flight = asyncio.create_task(
+                _send(db, "telegram", seeker, "c-s", photos, visual, files=("red",))
+            )
+            # ждём входа в stage 1 в рабочем потоке
+            await asyncio.to_thread(entered_s1.wait, 5.0)
+            assert entered_s1.is_set()
+            # пока идёт stage 1, пользователь жмёт «в меню»
+            menu_screen = await _send(db, "telegram", seeker, "c-s", photos, visual, action="home")
+            assert menu_screen is not None and menu_screen.step == "home"
+            release_s1.set()
+            stale = await in_flight
+            assert stale is None
+            assert backend.stage1_calls == 1
+            assert backend.stage2_calls == 0
+        finally:
+            await tx.rollback()
+
+
+def _load_425_real_onnx_assets() -> tuple[Path, Path, Path, Path, bytes, bytes] | None:
+    from tests.samples import samples
+
+    root = Path(__file__).resolve().parent.parent
+    sig_p = root / ".local/models/siglip2-base/vision_model.onnx"
+    dino_p = root / ".local/models/dinov2-vits14-reg-392/model.onnx"
+    ref_p = root / ".local/models/dinov2-vits14-reg-392/ref_bank_v3_small.npz"
+    det_p = root / ".local/models/dfine-s-obj365/model.onnx"
+    if not (sig_p.is_file() and dino_p.is_file() and ref_p.is_file()):
+        return None
+    samples_dir = root / ".local/samples"
+    samples(samples_dir)
+    return (
+        sig_p,
+        dino_p,
+        ref_p,
+        det_p,
+        (samples_dir / "thermos.jpg").read_bytes(),
+        (samples_dir / "charger.jpg").read_bytes(),
+    )
+
+
+async def test_425_v3_dense_real_onnx_search_and_rollback_to_v2(engine: AsyncEngine) -> None:
+    """4.25: интеграционный тест на реальных локальных onnx-весах v3_small + переключение обратно на v2."""
+    loaded = await asyncio.to_thread(_load_425_real_onnx_assets)
+    if loaded is None:
+        pytest.skip("локальные onnx-веса v3_small отсутствуют")
+    sig_p, dino_p, ref_p, det_p, thermos_bytes, charger_bytes = loaded
+    raw_imgs = {"thermos": thermos_bytes, "charger": charger_bytes}
+    store = MemoryStore()
+    photos = Photos(store, AsyncMock(side_effect=lambda ref: raw_imgs[ref]))
+
+    vis_v3 = VisualSearch.configured(
+        Settings(
+            visual_search_backend="v3_dense",
+            visual_model_path=str(sig_p),
+            visual_dense_model_path=str(dino_p),
+            visual_dense_ref_bank_path=str(ref_p),
+        )
+    )
+    assert vis_v3 is not None and vis_v3.is_dense and vis_v3.detector is None
+
+    async with engine.connect() as conn:
+        tx = await conn.begin()
+        try:
+            await conn.execute(text("UPDATE listings SET status='archived' WHERE status='active'"))
+            db: AsyncEngine = _Isolated(conn)  # type: ignore[assignment]
+            author = uuid4().hex
+            seeker = uuid4().hex
+
+            t_id = await _publish_found_with_photos(
+                db, "time", author, "c-a", photos, "синий термос в цт", ("charger", "thermos")
+            )
+            c_id = await _publish_found_with_photos(
+                db, "time", author, "c-a", photos, "белая зарядка в дукате", ("charger",)
+            )
+            assert await vis_v3.index_missing(db, store, limit=10) == 3
+            assert await vis_v3.index_missing(db, store, limit=10) == 0
+
+            # поиск через v3_dense находит t_id по 2-му кадру (thermos)
+            await _send(db, "telegram", seeker, "c-s", photos, vis_v3, action="l:photo")
+            res_v3 = await _send(db, "telegram", seeker, "c-s", photos, vis_v3, files=("thermos",))
+            assert res_v3 is not None and res_v3.stream is not None
+            assert res_v3.stream.card_ids[0] == t_id
+            assert any(b.action.endswith(":i2") for m in res_v3.messages for b in m.buttons)
+            assert c_id not in res_v3.stream.card_ids
+
+            # переключение обратно на v2 на той же базе работает без конфликтов индексов
+            has_det = await asyncio.to_thread(det_p.is_file)
+            vis_v2 = VisualSearch.configured(
+                Settings(
+                    visual_search_backend="v2",
+                    visual_model_path=str(sig_p),
+                    visual_detector_path=str(det_p) if has_det else "",
+                )
+            )
+            assert vis_v2 is not None and not vis_v2.is_dense
+            assert await vis_v2.index_missing(db, store, limit=10) >= 3
+            await _send(db, "telegram", seeker, "c-s", photos, vis_v2, action="l:photo")
+            res_v2 = await _send(db, "telegram", seeker, "c-s", photos, vis_v2, files=("thermos",))
+            assert res_v2 is not None and res_v2.stream is not None
+            assert t_id in res_v2.stream.card_ids
+        finally:
+            await tx.rollback()
+
+
+def _dense_rule(**kwargs: float) -> VisualSearch:
+    return VisualSearch(
+        backend="v3_dense",
+        dense_threshold=0.192588,
+        dense_multi_threshold=0.248143,
+        **kwargs,
+    )
+
+
+def test_415_dense_two_weak_angles_of_one_item_are_accepted() -> None:
+    """два ракурса по 0.21/0.22 с большим отрывом проходят, хотя каждый ниже строгого порога."""
+    vis = _dense_rule()
+    scores = {485: [0.211, 0.217], 484: [-0.038, -0.026], 473: [-0.2]}
+    assert vis._dense_accepts(485, 0.217, scores, is_multi=True)
+    # тот же кадр один (повторы не считаются) идёт по обычному порогу одиночного фото
+    assert vis._dense_accepts(485, 0.217, {485: [0.217]}, is_multi=False)
+    assert not vis._dense_accepts(485, 0.217, {485: [0.217]}, is_multi=True)
+
+
+def test_415_dense_multi_keeps_strict_rules_for_weak_or_ambiguous_matches() -> None:
+    vis = _dense_rule()
+    # лучший кадр выше строгого порога проходит один
+    assert vis._dense_accepts(1, 0.30, {1: [0.30, 0.0]}, is_multi=True)
+    # второй ракурс слабее 0.17 — подтверждения нет
+    assert not vis._dense_accepts(1, 0.22, {1: [0.22, 0.12]}, is_multi=True)
+    # лучший кадр ниже обычного порога — подтверждения не хватает
+    assert not vis._dense_accepts(1, 0.18, {1: [0.18, 0.18]}, is_multi=True)
+    # два похожих объявления: отрыв меньше 0.08, подтверждение не засчитывается
+    close = {1: [0.22, 0.20], 2: [0.19, 0.15]}
+    assert not vis._dense_accepts(1, 0.22, close, is_multi=True)
+    assert not vis._dense_accepts(2, 0.19, close, is_multi=True)
+    # одиночный запрос сохраняет прежний порог
+    assert not vis._dense_accepts(1, 0.19, {1: [0.19]}, is_multi=False)
+    assert vis._dense_accepts(1, 0.20, {1: [0.20]}, is_multi=False)
+
+
+def test_417_visual_empty_screen_hints_to_retake_small_item_with_and_without_campus() -> None:
+    """пустая выдача по фото советует снять мелкую вещь отдельно и ближе в обоих вариантах экрана."""
+    from app.dialogs.browse import VISUAL_SMALL_ITEM_HINT, empty_results
+    from app.services.browse import View
+
+    for filters in ({"visual": "1"}, {"visual": "1", "campus": "ct"}):
+        screen = empty_results(View("tok", "list", [], filters))  # type: ignore[arg-type]
+        assert "похожих находок не нашлось" in screen.text
+        assert VISUAL_SMALL_ITEM_HINT in screen.text
+        assert any(b.action == "l:photo" for b in screen.buttons)

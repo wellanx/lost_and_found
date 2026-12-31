@@ -48,7 +48,6 @@ from app.services.reminders import MaintenanceStats, run_maintenance
 from app.services.visual_search import (
     VisualSearch,
     VisualSearchUnavailableError,
-    index_missing_embeddings,
 )
 
 log = structlog.get_logger()
@@ -184,14 +183,7 @@ async def run_once(
     embeddings_indexed = 0
     if photo_store is not None and visual is not None:
         try:
-            embeddings_indexed = await index_missing_embeddings(
-                engine,
-                photo_store,
-                visual.embedder,
-                limit=20,
-                detector=visual.detector,
-                max_catalog_regions=visual.max_catalog_regions,
-            )
+            embeddings_indexed = await visual.index_missing(engine, photo_store, limit=20)
         except VisualSearchUnavailableError:
             pass
     async with engine.begin() as conn:

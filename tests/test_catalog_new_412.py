@@ -326,7 +326,7 @@ async def test_412_12_new_stop_after_10_mid_batch_failure_campus_same_ts_and_two
                 for i in range(1, 5)
             ]
             # acc_c заходит в «показать все», но резервирует batch 1 из старых 10 (если бы они были) или
-            # нажимает фильтр «📍 дукат» на пустой/первой выдаче — проверяем напрямую через «показать все» + «📍 дукат»:
+            # нажимает фильтр «🏢 дукат» на пустой/первой выдаче — проверяем напрямую через «показать все» + «🏢 дукат»:
             # добавим 10 старых вещей (помеченных раньше baseline acc_c, чтобы они заняли batch 1 «показать все»)
             old_ts = await conn.scalar(
                 text(
@@ -353,8 +353,8 @@ async def test_412_12_new_stop_after_10_mid_batch_failure_campus_same_ts_and_two
             all_action = next(b.action for b in cc_choice.buttons if b.action == "latest:all")
             cc_all = await acc_c.send(action=all_action)
             await _deliver(db, target, acc_c.actor, cc_all)
-            # выбираем корпус «📍 дукат»: показываются и отмечаются просмотренными только находки дуката (4 шт.)
-            cc_dukat = await acc_c.send(action=key(cc_all, "📍 дукат"))
+            # выбираем корпус «🏢 дукат»: показываются и отмечаются просмотренными только находки дуката (4 шт.)
+            cc_dukat = await acc_c.send(action=key(cc_all, "🏢 дукат"))
             assert cc_dukat.stream is not None
             await _deliver(db, target, acc_c.actor, cc_dukat)
             # если 4 новых дуката попали на 2-ю страницу дуката, долистаем дукат до конца
@@ -468,13 +468,13 @@ async def test_412_campus_filter_inside_open_new_selection_preserves_items_and_m
             assert opened.stream is not None and opened.stream.card_ids == (ct_one,)
             await _deliver(db, target, user.actor, opened)
 
-            # 1) под этой же выдачей «📍 цт» снова показывает №ct_one (а не «новых находок нет»!)
-            only_ct = await user.send(action=key(opened, "📍 цт"))
+            # 1) под этой же выдачей «🏢 цт» снова показывает №ct_one (а не «новых находок нет»!)
+            only_ct = await user.send(action=key(opened, "🏢 цт"))
             assert only_ct.stream is not None and only_ct.stream.card_ids == (ct_one,)
             await _deliver(db, target, user.actor, only_ct)
 
-            # 2) «📍 дукат» -> пусто, затем «все корпуса» -> снова показывает №ct_one
-            only_dukat = await user.send(action=key(only_ct, "📍 дукат"))
+            # 2) «🏢 дукат» -> пусто, затем «все корпуса» -> снова показывает №ct_one
+            only_dukat = await user.send(action=key(only_ct, "🏢 дукат"))
             assert not only_dukat.messages and "новых находок нет · дукат" in only_dukat.text
             reset_all = await user.send(action=key(only_dukat, "все корпуса"))
             assert reset_all.stream is not None and reset_all.stream.card_ids == (ct_one,)
@@ -484,7 +484,7 @@ async def test_412_campus_filter_inside_open_new_selection_preserves_items_and_m
             await conn.execute(
                 text("UPDATE listings SET status='archived' WHERE id=:id"), {"id": ct_one}
             )
-            after_archive = await user.send(action=key(reset_all, "📍 цт"))
+            after_archive = await user.send(action=key(reset_all, "🏢 цт"))
             assert not after_archive.messages and "новых находок нет · цт" in after_archive.text
 
             # 4) при следующем входе в «все потеряшки» доставленная находка уже просмотрена
@@ -494,7 +494,7 @@ async def test_412_campus_filter_inside_open_new_selection_preserves_items_and_m
             reenter = await user.send("все потеряшки")
             assert reenter.step != "latest_choice"
 
-            # 5) 12 новых (6 дукат, 6 цт; 10 в первой порции) -> «📍 цт» показывает все 6 цт,
+            # 5) 12 новых (6 дукат, 6 цт; 10 в первой порции) -> «🏢 цт» показывает все 6 цт,
             #    при этом непоказанная 6-я находка дуката сохраняется как новая при следующем входе!
             dukat_6 = [
                 listing_id(await publish_found(author, description=f"дукат новая {i}, B51{i}"))
@@ -518,7 +518,7 @@ async def test_412_campus_filter_inside_open_new_selection_preserves_items_and_m
             )
             await _deliver(db, target, user.actor, batch1)
 
-            ct_filtered = await user.send(action=key(batch1, "📍 цт"))
+            ct_filtered = await user.send(action=key(batch1, "🏢 цт"))
             assert ct_filtered.stream is not None and set(ct_filtered.stream.card_ids) == set(ct_6)
             await _deliver(db, target, user.actor, ct_filtered)
 

@@ -185,7 +185,7 @@ async def test_user_text_stays_in_message(engine: AsyncEngine, platform: Platfor
     assert title in listing.text
     card_msg = next(m for m in listing.messages if m.listing_id == lid)
     assert title in card_msg.text and "B528" in card_msg.text
-    assert "📍 дукат, B528" in card_msg.text and "📦 передано охране" in card_msg.text
+    assert "🏢 дукат, B528" in card_msg.text and "📦 передано охране" in card_msg.text
     assert any(b.caption == "где вещь" for b in card_msg.buttons)
     opened = await author.send(f"№{lid}")
     assert title in opened.text and "B528" in opened.text
